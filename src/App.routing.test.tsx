@@ -122,6 +122,20 @@ describe('role-based hash routing', () => {
     );
   });
 
+  it.each([
+    ['root URL', ''],
+    ['student dashboard URL', '#dashboard'],
+  ])('routes an instructor from the %s to the faculty dashboard', async (_label, hash) => {
+    authState.role = 'instructor';
+    window.history.replaceState(null, '', `/${hash}`);
+
+    render(<App />);
+
+    expect(await screen.findByTestId('faculty-dashboard')).toBeTruthy();
+    await waitForHash('instructor');
+    expect(screen.queryByTestId('student-dashboard')).toBeNull();
+  });
+
   it.each(adminRoutes)('navigates to %s by clicking its admin navigation item', async (label, hash, pageTestId) => {
     window.history.replaceState(null, '', '/#admin');
     render(<App />);

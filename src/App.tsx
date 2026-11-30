@@ -195,6 +195,16 @@ function MainApp() {
 
       setIsLoginRoute(false);
 
+      if (role === 'instructor' && (!hash || hash === 'dashboard')) {
+        setCurrentTab('instructor');
+        window.history.replaceState(
+          null,
+          document.title,
+          `${window.location.pathname}${window.location.search}#instructor`
+        );
+        return;
+      }
+
       const validTabs: NavTab[] = [
         'dashboard',
         'courses',
