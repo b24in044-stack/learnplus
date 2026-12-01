@@ -23,6 +23,8 @@ class FakeQuery:
         self.is_single = False
         self.write_rows = None
         self.conflict = None
+        self.ignore_duplicates = False
+        self.update_rows = None
 
     def select(self, _fields):
         self.client.selections[-1] = (self.table_name, _fields)
@@ -50,12 +52,25 @@ class FakeQuery:
         self.write_rows = values
         return self
 
-    def upsert(self, values, on_conflict=None):
+    def upsert(self, values, on_conflict=None, ignore_duplicates=False):
         self.write_rows = values
         self.conflict = on_conflict
+        self.ignore_duplicates = ignore_duplicates
+        return self
+
+    def update(self, values):
+        self.update_rows = values
         return self
 
     def execute(self):
+        if self.update_rows is not None:
+            assert set(self.update_rows) <= {"course_id", "payload"}
+            assert set(self.filters) == {"owner_id", "record_type", "legacy_id"}
+            rows = self.client.tables.get(self.table_name, [])
+            for row in rows:
+                if all(row.get(key) == value for key, value in self.filters.items()):
+                    row.update(self.update_rows)
+            return SimpleNamespace(data=[])
         if self.write_rows is not None:
             if self.table_name == "student_agent_records":
                 rows = self.client.tables.setdefault(self.table_name, [])
@@ -65,6 +80,8 @@ class FakeQuery:
                         "record_type",
                         "legacy_id",
                     )):
+                        if self.ignore_duplicates:
+                            return SimpleNamespace(data=[])
                         existing.update(self.write_rows)
                         break
                 else:
@@ -335,6 +352,17 @@ async def test_agent_records_are_upserted_with_owner_and_record_type_scope():
     assert loaded["conceptId"] == "loops"
     assert client.writes[0][1]["record_type"] == "concept_mastery"
     assert client.writes[0][1]["owner_id"] == USER_ID
+    foreign_owner = str(uuid4())
+    client.tables["student_agent_records"].append({
+        "owner_id": foreign_owner, "record_type": "concept_mastery", "legacy_id": "loops",
+        "course_id": COURSE_ID, "payload": {"masteryScore": 25},
+    })
+    await repo.save_agent_record("concept_mastery", "loops", {"masteryScore": 80}, merge=True)
+    updated = await repo.get_agent_record("concept_mastery", "loops")
+    assert updated["masteryScore"] == 80
+    assert updated["courseId"] == COURSE_ID
+    assert client.tables["student_agent_records"][1]["payload"]["masteryScore"] == 25
+
 
 
 @pytest.mark.asyncio

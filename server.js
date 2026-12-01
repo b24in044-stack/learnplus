@@ -482,20 +482,44 @@ function asyncRoute(handler) {
   };
 }
 
+async function checkAiReadiness() {
+  try {
+    const upstream = new URL('/health', process.env.AI_SERVICE_URL || 'http://127.0.0.1:8100');
+    const response = await fetch(upstream, { signal: AbortSignal.timeout(2500), redirect: 'error' });
+    if (!response.ok) return { reachable: false, ready: false };
+    const health = await response.json();
+    const reachable = health?.service === 'student-agent-ai';
+    return { reachable, ready: reachable && health.status === 'ok' };
+  } catch {
+    return { reachable: false, ready: false };
+  }
+}
+
 app.get('/api/v1/health', asyncRoute(async (_req, res) => {
+  const checkAi = process.env.NODE_ENV === 'production';
+  const aiCheck = checkAi ? checkAiReadiness() : Promise.resolve(null);
+  const configured = isSupabaseConfigured();
   let supabaseConnected = false;
   let supabaseErrorCode;
-  if (isSupabaseConfigured()) {
-    const { error } = await getAdminSupabaseClient().from('profiles').select('id').limit(1);
-    supabaseConnected = !error;
-    supabaseErrorCode = error?.code;
+  if (configured) {
+    try {
+      const { error } = await getAdminSupabaseClient().from('profiles').select('id')
+        .limit(1).abortSignal(AbortSignal.timeout(2500));
+      supabaseConnected = !error;
+      supabaseErrorCode = error?.code;
+    } catch {
+      supabaseErrorCode = 'health_check_failed';
+    }
   }
-  res.status(isSupabaseConfigured() && supabaseConnected ? 200 : 503).json({
-    status: isSupabaseConfigured() && supabaseConnected ? 'ok' : 'degraded',
+  const ai = await aiCheck;
+  const ready = supabaseConnected && (!checkAi || ai?.ready);
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'ok' : 'degraded',
     service: 'student-agent-ai',
     demo_mode: DEMO_MODE,
-    supabase_configured: isSupabaseConfigured(),
+    supabase_configured: configured,
     supabase_connected: supabaseConnected,
+    ...(ai ? { ai_reachable: ai.reachable, ai_ready: ai.ready } : {}),
     ...(supabaseErrorCode ? { supabase_error_code: supabaseErrorCode } : {}),
     timestamp: new Date().toISOString(),
   });

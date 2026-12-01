@@ -170,6 +170,11 @@ def create_app(
             headers={"Retry-After": str(retry_after)},
         )
 
+    @application.get("/live", include_in_schema=False)
+    async def live():
+        return {"service": "learnplus-fastapi"}
+
+
     @application.get("/health", response_model=HealthResponse)
     async def health(request: Request):
         provider_configured = config.provider_is_configured

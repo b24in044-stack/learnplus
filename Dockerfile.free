@@ -1,0 +1,26 @@
+FROM node:24-bookworm-slim AS frontend
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+ARG VITE_SUPABASE_URL
+ARG VITE_SUPABASE_PUBLISHABLE_KEY
+ARG VITE_PILOT_INVITE_ONLY=false
+ENV VITE_API_BASE_URL=/api/v1 VITE_DEMO_MODE=false
+RUN npm run build && npm prune --omit=dev
+
+FROM python:3.13-slim-bookworm
+COPY --from=frontend /usr/local/bin/node /usr/local/bin/node
+WORKDIR /app
+COPY ai_service/requirements-free.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
+COPY --from=frontend /app/node_modules ./node_modules
+COPY --from=frontend /app/dist ./dist
+COPY package.json server.js ./
+COPY server ./server
+COPY ai_service ./ai_service
+COPY scripts/start-free.py ./scripts/start-free.py
+ENV NODE_ENV=production DEMO_MODE=false EMBEDDING_ENABLED=false AI_SERVICE_URL=http://127.0.0.1:8100 TRUST_PROXY_HOPS=1 PYTHONUNBUFFERED=1 \
+    AI_REQUESTS_PER_MINUTE=3
+EXPOSE 8000
+CMD ["python", "scripts/start-free.py"]

@@ -397,12 +397,22 @@ class SupabaseLearningRepository:
             "record_type": collection_name,
             "payload": payload,
         }
-        self._run_query(
+        inserted = self._run_query(
             client.table("student_agent_records").upsert(
                 record,
                 on_conflict="owner_id,record_type,legacy_id",
+                ignore_duplicates=True,
             )
         )
+        if not inserted:
+            # Conflict keys are insert-only for the authenticated database role.
+            self._run_query(
+                client.table("student_agent_records")
+                .update({"course_id": record["course_id"], "payload": payload})
+                .eq("owner_id", self._user_id)
+                .eq("record_type", collection_name)
+                .eq("legacy_id", record_id)
+            )
 
     async def save_agent_record(
         self,
