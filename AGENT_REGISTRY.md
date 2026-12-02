@@ -80,4 +80,3 @@ Canonical `coordinator` runs the `learning_analysis` workflow after evidence mat
 ## Document retrieval fallback
 
 Tutor and Assessment reuse the existing retrieval boundary for keyword fallback. Tutor citations record the retrieval mode. The canonical registry still contains nine agents. This change does not alter Knowledge Graph persistence or add functional health telemetry.
-

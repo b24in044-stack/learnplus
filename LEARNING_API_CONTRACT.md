@@ -15,4 +15,3 @@ Aggregate states are NOT_ELIGIBLE, PENDING, PROCESSING, FAILED and COMPLETED. ST
 - GET /api/v1/agents/learning-analysis/history returns items and nextBefore. The default limit is 25 and the maximum is 100. The optional before parameter is an exclusive assignment-number cursor. Subject and status filters apply before the limit. Every request checks current course authorization and student ownership.
 - GET /api/v1/agents/learning-analysis?compact=true returns revision, status, pendingEvidence and performance for the home dashboard. It contains no question-level results.
 - The existing full overview still contains legacy assignment summaries for compatibility. Chart data comes from the published analytics, tracing and profile stages. Changing history pages does not change the aggregate evidence set. Individual topic bars use the selected assignment endpoint.
-

@@ -76,7 +76,7 @@ select ok(not has_table_privilege('authenticated','private.assignment_evidence_c
   'Student role cannot change claims');
 create function pg_temp.analysis(operation text, token uuid default null, stage text default null)
 returns jsonb language sql as $$
-  select public.learning_analysis_run(actor, operation, 'fixture', 
+  select public.learning_analysis_run(actor, operation, 'fixture',
     public.student_assignment_model(actor,'snapshot','fixture')->>'revision', token,stage,'{}')
   from (select '400a0000-0000-4000-a000-000000000001'::uuid actor) fixture
 $$;

@@ -57,4 +57,3 @@ The learning analysis table is in the private schema with RLS enabled and no dir
 ## Keyword retrieval controls
 
 PostgreSQL validates the authenticated approved account and optional course access, then searches only the active document generation. A foreign document must be explicitly published to the requested course and linked to a published course material. The function has an empty search path, bounded input and no anonymous execute grant. The existing authenticated ingestion path uses only granted columns and never returns chunk-write payloads. Local coverage checks authorization, publication and generation isolation.
-

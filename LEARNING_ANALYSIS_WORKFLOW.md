@@ -24,4 +24,3 @@ The existing acknowledgement callback schedules processing. The workspace polls 
 ## Dashboard refresh
 
 Acknowledgement remains the sole automatic write trigger after results render. The workspace and home dashboard read revision status while evidence or analysis is pending, with five-second polling and a 90-second budget per visit. The Learning workspace offers manual refresh and trusted retry. History uses an independent descending assignment-number cursor and the home dashboard keeps institutional marks separate.
-

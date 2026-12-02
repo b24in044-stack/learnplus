@@ -234,7 +234,7 @@ Phase 4C can consume the authorized profile and immutable question evidence. It 
 ## Phase 4 practice analysis
 
 The existing Learning Agent workspace reads scoped snapshots from `private.learning_analysis_runs`. The Coordinator workflow builds Student Modeling, Knowledge Tracing, Learning Analytics, Recommendation and Explainability outputs after trusted evidence commits. The existing six layers and nine canonical agents remain. See [Learner Intelligence](LEARNER_INTELLIGENCE.md) and [Learning analysis workflow](LEARNING_ANALYSIS_WORKFLOW.md).
-    
+
 ## Phase 4 interactive Learning Agent
 
 The workspace renders assignment accuracy over time, subject performance, concept mastery distribution, topic performance classifications, individual assignment topics, and persisted mastery history. Native SVG and HTML use the existing layout and controls. Line charts keep at most 30 points in the DOM per page. Mastery distribution counts authorized curriculum topics without eligible observations as Not Started. Topics with eligible but unanswered evidence have no estimate and do not enter the donut.
@@ -245,4 +245,3 @@ History uses the separate authenticated cursor endpoint. The completed assignmen
 ## College-ready upgrade checkpoint
 
 Supabase password recovery now survives profile restoration and token refresh. The LLM + RAG Layer supports a PostgreSQL keyword route over authorized active document generations. Ingestion can store lexical-only chunks with an explicit mode and absent embedding. The Tutor displays a keyword attribution for fallback citations. The Assessment generation path can use the same authorized sources. This adds no architectural layer or canonical agent.
-

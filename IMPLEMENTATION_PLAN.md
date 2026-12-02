@@ -146,4 +146,3 @@ The local interactive chart and cursor pagination work follows the existing trus
 ## College-ready upgrade checkpoint
 
 Audit, recovery-session stabilization and lexical RAG were implemented locally. The next open implementation areas are institutional account lifecycle, complete institutional hierarchy, Tutor and Exam preparation coverage, persistent graph, school portal integration and monitoring. APPLICATION_AUDIT_REPORT.md records current checkpoints and open acceptance gates.
-

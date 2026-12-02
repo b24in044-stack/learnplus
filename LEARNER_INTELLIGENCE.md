@@ -16,4 +16,3 @@ The dashboard distinguishes insufficient support from low observed performance. 
 ## Dashboard metrics and chart sources
 
 Assignment lines use accuracy by assignment number and expose date, marks and accuracy. Subject bars use question-weighted aggregates. Topic bars show descriptive Student Modeling classifications and evidence counts. Individual topic bars derive counts and difficulties from the selected assignment. The mastery donut uses authorized curriculum and persisted tracing classifications. The mastery history chart plots persisted previous and current estimates with assignment and question evidence counts. Chart focus and pointer interactions reveal the related values. Large line series render in pages of 30 points.
-

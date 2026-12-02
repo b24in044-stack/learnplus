@@ -36,4 +36,3 @@ The backend and Faculty Portal Course Documents view accept PDF, DOCX, TXT and M
 Coding Lab stores submissions, but execution remains unavailable unless a separately approved isolated execution service is configured. Do not execute student code in Express or FastAPI. No execution result is returned as successful while execution is disabled.
 
 The four local Storage buckets are `course-materials`, `student-documents`, `student-submissions`, and `project-documents`; all are private and locally verified with 10 MiB limits. Keep `.env*` ignored; only `.env.example` may be committed.
-
