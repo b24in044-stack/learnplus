@@ -1,3 +1,4 @@
+import { PilotRoster } from './PilotRoster';
 import React, { useCallback, useEffect, useState } from 'react';
 import { AlertCircle, BookOpen, Plus, RefreshCw, ShieldAlert } from 'lucide-react';
 import { api } from '../../services/api';
@@ -18,6 +19,9 @@ export const AdminWorkspace: React.FC = () => {
     id: string;
     email: string;
     isApproved: boolean | null;
+    isActive: boolean;
+    rollNumber: string | null;
+    employeeId: string | null;
     branchId: string | null;
   }>>([]);
   const [academicStructure, setAcademicStructure] = useState<AcademicStructure>({
@@ -45,6 +49,10 @@ export const AdminWorkspace: React.FC = () => {
   const [isSaving, setIsSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
+  const [agentStatus, setAgentStatus] = useState<{
+    agents: Array<{ agent_id: string; status: 'available' | 'degraded' | 'unavailable' }>;
+    ragAvailable: boolean;
+  } | null>(null);
   const activeInstitutionId = setup?.institutionId || setup?.institutions[0]?.id || null;
   const loadAssignments = useCallback(async () => {
     setIsLoading(true);
@@ -82,6 +90,18 @@ export const AdminWorkspace: React.FC = () => {
         setData({ faculty: [], courses: [] });
         setOverview(null);
       }
+      try {
+        const status = await api.getAgentStatus();
+        setAgentStatus({
+          agents: status.agents,
+          ragAvailable: status.rag_available,
+        });
+      } catch {
+        setAgentStatus({
+          agents: [],
+          ragAvailable: false,
+        });
+      }
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : 'Course assignments could not be loaded.');
     } finally {
@@ -114,7 +134,7 @@ export const AdminWorkspace: React.FC = () => {
         code: courseCode.trim(),
         title: courseTitle.trim(),
         description: courseDescription.trim(),
-        facultyId,
+        facultyId: import.meta.env.VITE_PILOT_INVITE_ONLY === 'true' && !facultyId ? null : facultyId,
         branchId: courseBranchId,
       });
       setCourseCode('');
@@ -122,7 +142,7 @@ export const AdminWorkspace: React.FC = () => {
       setCourseDescription('');
       setCourseBranchId('');
       setSuccessMessage(
-        `Course created and assigned to faculty. ${enrolledStudentCount} student${enrolledStudentCount === 1 ? '' : 's'} enrolled from the selected branch.`,
+         `${facultyId ? 'Course created and assigned to faculty.' : 'Pilot subject created.'} ${enrolledStudentCount} student${enrolledStudentCount === 1 ? '' : 's'} enrolled from the selected branch.`,
       );
       await loadAssignments();
     } catch (error) {
@@ -179,6 +199,22 @@ export const AdminWorkspace: React.FC = () => {
       await loadAssignments();
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : 'Student could not be approved.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const setStudentStatus = async (profileId: string, isActive: boolean) => {
+    if (!activeInstitutionId) return;
+    setErrorMessage('');
+    setSuccessMessage('');
+    setIsSaving(true);
+    try {
+      await api.setStudentAccountStatus(activeInstitutionId, profileId, isActive);
+      setSuccessMessage(isActive ? 'Student account activated.' : 'Student account deactivated.');
+      await loadAssignments();
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Student account status could not be changed.');
     } finally {
       setIsSaving(false);
     }
@@ -353,6 +389,31 @@ export const AdminWorkspace: React.FC = () => {
       )}
       {successMessage && <p role="status" className="rounded-lg border border-green-200 bg-green-50 p-3 text-sm text-green-800">{successMessage}</p>}
 
+      <Card className="space-y-3 p-5">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">Agent health monitoring</h2>
+          <p className="mt-1 text-sm text-slate-600">
+            Live dependency status for the nine registered agents. RAG is {agentStatus?.ragAvailable ? 'available' : 'not verified or unavailable'}.
+          </p>
+        </div>
+        {!agentStatus && <p className="text-sm text-slate-600">Loading agent status…</p>}
+        {agentStatus?.agents.length === 0 && <p className="text-sm text-amber-700">Agent status could not be verified.</p>}
+        {agentStatus && agentStatus.agents.length > 0 && (
+          <div className="grid gap-2 md:grid-cols-3">
+            {agentStatus.agents.map((agent) => (
+              <div key={agent.agent_id} className="flex items-center justify-between rounded-lg border border-slate-200 p-3 text-sm">
+                <span className="font-medium text-slate-800">{agent.agent_id.replaceAll('_', ' ')}</span>
+                <span className={agent.status === 'available' ? 'text-green-700' : agent.status === 'degraded' ? 'text-amber-700' : 'text-red-700'}>
+                  {agent.status}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      {activeInstitutionId && <PilotRoster key={activeInstitutionId} institutionId={activeInstitutionId} structure={academicStructure} />}
+
       {setup && !setup.institutionId && (
         <Card className="space-y-4 p-5">
           <div>
@@ -361,7 +422,7 @@ export const AdminWorkspace: React.FC = () => {
           </div>
           <form onSubmit={createInstitution} className="grid gap-4 md:grid-cols-[1fr_180px_auto]">
             <label className="text-sm font-medium text-slate-700">Institution name<input value={institutionName} onChange={(event) => setInstitutionName(event.target.value)} maxLength={200} required className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2" /></label>
-            <label className="text-sm font-medium text-slate-700">Code<input value={institutionCode} onChange={(event) => setInstitutionCode(event.target.value)} pattern="[a-z0-9][a-z0-9_-]{1,39}" required className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2" /></label>
+            <label className="text-sm font-medium text-slate-700">Code<input value={institutionCode} onChange={(event) => setInstitutionCode(event.target.value)} pattern="[a-z0-9][a-z0-9_\\-]{1,39}" required className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2" /></label>
             <div className="flex items-end"><Button type="submit" variant="primary" isLoading={isSaving}>Create institution</Button></div>
           </form>
         </Card>
@@ -524,6 +585,12 @@ export const AdminWorkspace: React.FC = () => {
                           <p className={`mt-1 text-xs ${student.isApproved ? 'text-green-700' : 'text-amber-700'}`}>
                             {student.isApproved === true ? 'Approved' : student.isApproved === false ? 'Pending approval' : 'Approval status unavailable'}
                           </p>
+                          <p className={`mt-1 text-xs ${student.isActive ? 'text-green-700' : 'text-red-700'}`}>
+                            {student.isActive ? 'Active account' : 'Deactivated account'}
+                          </p>
+                          {student.rollNumber && (
+                            <p className="mt-1 text-xs text-slate-600">Roll number: {student.rollNumber}</p>
+                          )}
                           {student.branchId && (
                             <p className="mt-1 text-xs text-slate-600">
                               {getBranchLabel(student.branchId)}
@@ -537,6 +604,14 @@ export const AdminWorkspace: React.FC = () => {
                             Approve student
                           </Button>
                         )}
+                        <Button
+                          type="button"
+                          variant={student.isActive ? 'outline' : 'primary'}
+                          isLoading={isSaving}
+                          onClick={() => void setStudentStatus(student.id, !student.isActive)}
+                        >
+                          {student.isActive ? 'Deactivate' : 'Activate'}
+                        </Button>
                         {academicStructure.branches.length > 0 && (
                           <>
                             <select
@@ -612,7 +687,7 @@ export const AdminWorkspace: React.FC = () => {
           </label>
           <label className="space-y-1 text-sm font-medium text-slate-700">
             Assign to faculty
-            <select value={facultyId} onChange={(event) => setFacultyId(event.target.value)} required disabled={data.faculty.length === 0} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2">
+            <select value={facultyId} onChange={(event) => setFacultyId(event.target.value)} required={import.meta.env.VITE_PILOT_INVITE_ONLY !== 'true'} disabled={data.faculty.length === 0} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2">
               <option value="">Select faculty</option>
               {data.faculty.map((faculty) => <option key={faculty.id} value={faculty.id}>{faculty.email}</option>)}
             </select>
@@ -628,7 +703,7 @@ export const AdminWorkspace: React.FC = () => {
             </select>
           </label>
           <div className="flex items-end">
-            <Button type="submit" variant="primary" isLoading={isSaving} disabled={!data.faculty.length || !academicStructure.branches.length} icon={<Plus size={15} />}>Create and assign</Button>
+            <Button type="submit" variant="primary" isLoading={isSaving} disabled={(import.meta.env.VITE_PILOT_INVITE_ONLY !== 'true' && !data.faculty.length) || !academicStructure.branches.length} icon={<Plus size={15} />}>{import.meta.env.VITE_PILOT_INVITE_ONLY === 'true' && !facultyId ? 'Create pilot subject' : 'Create and assign'}</Button>
           </div>
         </form>
       </Card>

@@ -9,7 +9,7 @@ from supabase_auth.errors import AuthError
 
 from ai_service.app.config import Settings, get_settings
 from ai_service.app.errors import ForbiddenError, ServiceUnavailableError, UnauthorizedError
-from ai_service.app.supabase_client import create_admin_supabase_client, create_user_supabase_client
+from ai_service.app.supabase_client import create_admin_supabase_client, create_user_supabase_client, optional_row
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +19,7 @@ class AuthenticatedUser:
     id: str
     role: str
     is_approved: bool = True
+    is_active: bool = True
 
 
 def _normalize_role(value: object) -> str | None:
@@ -30,23 +31,23 @@ def _normalize_role(value: object) -> str | None:
     return role if role in {"student", "faculty", "admin"} else None
 
 
-def _verify_and_load_profile(token: str, settings: Settings) -> tuple[str, str, bool]:
+def _verify_and_load_profile(token: str, settings: Settings) -> tuple[str, str, bool, bool]:
     try:
         client = create_user_supabase_client(settings, token)
         auth_response = client.auth.get_user(token)
-        user = auth_response.user
+        user = getattr(auth_response, "user", None)
         if user is None or not isinstance(user.id, str) or not user.id:
             raise UnauthorizedError("The Supabase access token is invalid.")
 
         profile_response = (
             create_admin_supabase_client(settings)
             .table("profiles")
-            .select("role,is_approved")
+            .select("role,is_approved,is_active")
             .eq("id", user.id)
             .maybe_single()
             .execute()
         )
-        profile = profile_response.data
+        profile = optional_row(profile_response)
         role = _normalize_role(profile.get("role") if isinstance(profile, dict) else None)
         if role is None:
             raise ForbiddenError("No trusted application profile exists for this account.")
@@ -54,7 +55,12 @@ def _verify_and_load_profile(token: str, settings: Settings) -> tuple[str, str, 
         if not isinstance(is_approved_value, bool):
             raise ServiceUnavailableError("The trusted profile approval status is unavailable.")
         is_approved = is_approved_value
-        return user.id, role, is_approved
+        is_active_value = profile.get("is_active") if isinstance(profile, dict) else None
+        if not isinstance(is_active_value, bool):
+            is_active = True
+        else:
+            is_active = is_active_value
+        return user.id, role, is_approved, is_active
     except (UnauthorizedError, ForbiddenError):
         raise
     except AuthError as error:
@@ -83,7 +89,7 @@ def _verify_and_load_profile(token: str, settings: Settings) -> tuple[str, str, 
 async def _authenticate_role(
     authorization: str | None = Header(default=None),
     settings: Settings | None = None,
-    required_role: str | tuple[str, ...] = "student",
+    required_role: str | None = "student",
 ) -> AuthenticatedUser:
     config = settings or get_settings()
     if not authorization or not authorization.startswith("Bearer "):
@@ -96,21 +102,25 @@ async def _authenticate_role(
         raise ServiceUnavailableError("AI service Supabase authentication is not configured.")
 
     authenticated_profile = await asyncio.to_thread(_verify_and_load_profile, token, config)
-    if len(authenticated_profile) == 2:
+    if len(authenticated_profile) == 4:
+        user_id, role, is_approved, is_active = authenticated_profile
+    elif len(authenticated_profile) == 3:
+        user_id, role, is_approved = authenticated_profile
+        is_active = True
+    else:
         user_id, role = authenticated_profile
         is_approved = True
-    else:
-        user_id, role, is_approved = authenticated_profile
+        is_active = True
     if not is_approved:
         raise ForbiddenError("This account is awaiting administrator approval.")
-    required_roles = (required_role,) if isinstance(required_role, str) else required_role
-    if role not in required_roles:
-        if "student" in required_roles and "faculty" in required_roles:
-            message = "The AI tutor is available to student and faculty accounts only."
-        elif "student" in required_roles:
-            message = "The AI tutor is available to student accounts only."
-        else:
-            message = "AI assessment generation is available to faculty accounts only."
+    if not is_active:
+        raise ForbiddenError("This account has been deactivated.")
+    if required_role is not None and role != required_role:
+        message = (
+            "The AI tutor is available to student accounts only."
+            if required_role == "student"
+            else "AI assessment generation is available to faculty accounts only."
+        )
         raise ForbiddenError(message)
     return AuthenticatedUser(id=user_id, role=role, is_approved=is_approved)
 
@@ -129,8 +139,8 @@ async def authenticate_faculty_request(
     return await _authenticate_role(authorization, settings, "faculty")
 
 
-async def authenticate_tutor_request(
+async def authenticate_any_request(
     authorization: str | None = Header(default=None),
     settings: Settings | None = None,
 ) -> AuthenticatedUser:
-    return await _authenticate_role(authorization, settings, ("student", "faculty"))
+    return await _authenticate_role(authorization, settings, None)

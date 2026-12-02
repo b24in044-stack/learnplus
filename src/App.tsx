@@ -15,6 +15,7 @@ import { RegistrationPage } from './components/auth/RegistrationPage';
 
 import { Assessment, AssessmentResult, UserRole } from './types';
 import { useAuthenticatedData } from './hooks/useAuthenticatedData';
+import { api } from './services/api';
 import { ErrorState } from './components/ui/ErrorState';
 import { EmptyState } from './components/ui/EmptyState';
 import { BookOpen } from 'lucide-react';
@@ -26,10 +27,10 @@ const CourseDetail = lazy(() => import('./components/courses/CourseDetail').then
 const AITutorWorkspace = lazy(() => import('./components/tutor/AITutorWorkspace').then(({ AITutorWorkspace: component }) => ({ default: component })));
 const StudyMaterials = lazy(() => import('./components/materials/StudyMaterials').then(({ StudyMaterials: component }) => ({ default: component })));
 const AssessmentList = lazy(() => import('./components/assessments/AssessmentList').then(({ AssessmentList: component }) => ({ default: component })));
+const AssignmentWorkspace = lazy(() => import('./components/assessments/AssignmentWorkspace').then(({ AssignmentWorkspace: component }) => ({ default: component })));
+const LearningIntelligence = lazy(() => import('./components/learning-path/LearningIntelligence').then(({ LearningIntelligence: component }) => ({ default: component })));
 const QuizRunner = lazy(() => import('./components/assessments/QuizRunner').then(({ QuizRunner: component }) => ({ default: component })));
 const QuizResultsView = lazy(() => import('./components/assessments/QuizResultsView').then(({ QuizResultsView: component }) => ({ default: component })));
-const AssignmentGenerationWorkspace = lazy(() => import('./components/assessments/AssignmentGenerationWorkspace').then(({ AssignmentGenerationWorkspace: component }) => ({ default: component })));
-const LearningAgentWorkspace = lazy(() => import('./components/learning-agent/LearningAgentWorkspace').then(({ LearningAgentWorkspace: component }) => ({ default: component })));
 const LearningAnalytics = lazy(() => import('./components/analytics/LearningAnalytics').then(({ LearningAnalytics: component }) => ({ default: component })));
 const PersonalizedLearningPath = lazy(() => import('./components/learning-path/PersonalizedLearningPath').then(({ PersonalizedLearningPath: component }) => ({ default: component })));
 const InstructorWorkspace = lazy(() => import('./components/instructor/InstructorWorkspace').then(({ InstructorWorkspace: component }) => ({ default: component })));
@@ -37,6 +38,8 @@ const AdminWorkspace = lazy(() => import('./components/admin/AdminWorkspace').th
 const StudyPlanner = lazy(() => import('./components/planner/StudyPlanner').then(({ StudyPlanner: component }) => ({ default: component })));
 const CodingLab = lazy(() => import('./components/lab/CodingLab').then(({ CodingLab: component }) => ({ default: component })));
 const AttendanceWorkspace = lazy(() => import('./components/academic/AttendanceWorkspace').then(({ AttendanceWorkspace: component }) => ({ default: component })));
+const FacultyOfficialExams = lazy(() => import('./components/academic/OfficialExams').then(({ FacultyOfficialExams: component }) => ({ default: component })));
+const StudentOfficialExams = lazy(() => import('./components/academic/OfficialExams').then(({ StudentOfficialExams: component }) => ({ default: component })));
 const ProjectResearchWorkspace = lazy(() => import('./components/academic/ProjectResearchWorkspace').then(({ ProjectResearchWorkspace: component }) => ({ default: component })));
 
 function MainApp() {
@@ -66,6 +69,7 @@ function MainApp() {
   // Global course & assessment state
   const { courses, assessments, isLoading: isLoadingUserData, error: userDataError, retry: retryUserData } = useAuthenticatedData();
   const [selectedCourseId, setSelectedCourseId] = useState<string | null>(null);
+  const [assignmentLaunch, setAssignmentLaunch] = useState<import('./types/learningAnalysis').AssignmentLaunch>();
 
   // Active quiz runner state
   const [activeQuiz, setActiveQuiz] = useState<Assessment | null>(null);
@@ -165,17 +169,6 @@ function MainApp() {
         return;
       }
 
-      if (['assignment-agent', 'learning-agent'].includes(hash) && role !== 'student') {
-        const homeTab = role === 'instructor' ? 'instructor' : 'dashboard';
-        setCurrentTab(homeTab);
-        window.history.replaceState(
-          null,
-          document.title,
-          `${window.location.pathname}${window.location.search}#${homeTab}`
-        );
-        return;
-      }
-
       if (hash === 'admin') {
         const fallbackTab = role === 'instructor' ? 'instructor' : 'dashboard';
         setCurrentTab(fallbackTab);
@@ -195,7 +188,18 @@ function MainApp() {
 
       setIsLoginRoute(false);
 
-      if (role === 'instructor' && (!hash || hash === 'dashboard')) {
+      if (!hash) {
+        const homeTab: NavTab = role === 'instructor' ? 'instructor' : 'dashboard';
+        setCurrentTab(homeTab);
+        window.history.replaceState(
+          null,
+          document.title,
+          `${window.location.pathname}${window.location.search}#${homeTab}`
+        );
+        return;
+      }
+
+      if (role === 'instructor' && hash === 'dashboard') {
         setCurrentTab('instructor');
         window.history.replaceState(
           null,
@@ -211,8 +215,7 @@ function MainApp() {
         'tutor',
         'materials',
         'assessments',
-        'assignment-agent',
-        'learning-agent',
+        'assignment-generation',
         'analytics',
         'learning-path',
         'planner',
@@ -237,10 +240,10 @@ function MainApp() {
 
   const handleNavigate = (
     tab: NavTab,
-    params?: { courseId?: string; assessmentId?: string; topicQuery?: string }
+    params?: { courseId?: string; assessmentId?: string; topicQuery?: string; assignmentLaunch?: import('./types/learningAnalysis').AssignmentLaunch }
   ) => {
     if (tab === 'materials' && role !== 'instructor') return;
-    if (['assignment-agent', 'learning-agent'].includes(tab) && role !== 'student') return;
+    if (tab === 'assignment-generation') setAssignmentLaunch(params?.assignmentLaunch);
     if (params?.courseId) {
       setSelectedCourseId(params.courseId);
     }
@@ -267,6 +270,15 @@ function MainApp() {
     setCurrentTab(tab);
     window.location.hash = tab;
     setIsMobileMenuOpen(false);
+  };
+
+  const startOfficialTopicPractice = async (courseId: string, topicId: string, topicTitle: string) => {
+    if (!courses.some((item) => item.id === courseId)) {
+      throw new Error('The course for this verified topic is no longer available.');
+    }
+    handleNavigate('assignment-generation', {
+      assignmentLaunch: { courseId, topicId, difficulty: 'Easy' },
+    });
   };
 
   const openNotifications = () => {
@@ -310,10 +322,8 @@ function MainApp() {
         return 'Study Materials';
       case 'assessments':
         return activeQuiz ? 'Assessment in Progress' : quizResult ? 'Assessment Results' : 'Assessments & Quizzes';
-      case 'assignment-agent':
+      case 'assignment-generation':
         return 'Assignment Generation Agent';
-      case 'learning-agent':
-        return 'Learning Agent';
       case 'analytics':
         return 'Learning Analytics';
       case 'learning-path':
@@ -342,7 +352,7 @@ function MainApp() {
   }
 
   // If user is on a login route or unauthenticated, show the dedicated LoginPage
-  if (isRegistrationRoute && !isAuthenticated && !isPasswordRecovery) {
+  if (isRegistrationRoute && import.meta.env.VITE_PILOT_INVITE_ONLY !== 'true' && !isAuthenticated && !isPasswordRecovery) {
     return (
       <RegistrationPage
         initialRole={loginRole}
@@ -362,7 +372,7 @@ function MainApp() {
     );
   }
 
-  if (isPasswordRecovery || (isLoginRoute && !isRegistrationRoute) || (!isAuthenticated && !isRegistrationRoute)) {
+  if (isPasswordRecovery || (isLoginRoute && !isRegistrationRoute) || !isAuthenticated) {
     return (
       <LoginPage
         initialRole={loginRole}
@@ -503,7 +513,7 @@ function MainApp() {
               ) : (
                 <AssessmentList
                   courses={courses}
-                  onNavigate={(tab, params) => handleNavigate(tab, params)}
+                  onOpenGenerator={() => handleNavigate('assignment-generation')}
                   onStartQuiz={(asmt) => {
                     setQuizResult(null);
                     setActiveQuiz(asmt);
@@ -514,18 +524,8 @@ function MainApp() {
             )
           )}
 
-          {currentTab === 'assignment-agent' && role === 'student' && (
-            <AssignmentGenerationWorkspace
-              courses={courses}
-              onNavigate={(tab, params) => handleNavigate(tab, params)}
-              onBack={() => handleNavigate('assessments')}
-            />
-          )}
-
-          {currentTab === 'learning-agent' && role === 'student' && (
-            <LearningAgentWorkspace
-              onNavigate={(tab, params) => handleNavigate(tab, params)}
-            />
+          {currentTab === 'assignment-generation' && role === 'student' && (
+            <AssignmentWorkspace launch={assignmentLaunch} onLearning={(courseId) => handleNavigate('learning-path', { courseId })} />
           )}
 
           {currentTab === 'analytics' && (
@@ -536,11 +536,17 @@ function MainApp() {
           )}
 
           {currentTab === 'learning-path' && (
+            <>
+            {role === 'student' && <LearningIntelligence
+              onAssignment={(launch) => handleNavigate('assignment-generation', { assignmentLaunch: launch })}
+              onTutor={(courseId, topicQuery) => handleNavigate('tutor', { courseId, topicQuery })}
+            />}
             <PersonalizedLearningPath
               courses={courses}
               activeCourseId={selectedCourseId}
               onNavigate={(tab, params) => handleNavigate(tab, params)}
             />
+            </>
           )}
 
           {currentTab === 'planner' && (
@@ -560,7 +566,18 @@ function MainApp() {
           )}
 
           {currentTab === 'instructor' && (
-            <InstructorWorkspace courses={courses} />
+            <>
+              <InstructorWorkspace courses={courses} />
+              {role === 'instructor' && <div className="mx-auto max-w-7xl px-6 pb-6"><FacultyOfficialExams courses={courses} /></div>}
+            </>
+          )}
+          {currentTab === 'dashboard' && role === 'student' && (
+            <div className="mx-auto max-w-7xl px-6 pb-6">
+              <StudentOfficialExams
+                onTutor={(courseId, topicQuery) => handleNavigate('tutor', { courseId, topicQuery })}
+                onPractice={startOfficialTopicPractice}
+              />
+            </div>
           )}
 
           {currentTab === 'admin' && role === 'admin' && <AdminWorkspace />}

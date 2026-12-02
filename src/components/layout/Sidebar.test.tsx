@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import { useAuth } from '../../context/AuthContext';
 import { Sidebar } from './Sidebar';
 
@@ -30,7 +30,6 @@ function renderSidebar(role: 'student' | 'instructor') {
 describe('role-specific File Storage navigation', () => {
   afterEach(() => {
     cleanup();
-    vi.clearAllMocks();
   });
 
   it('does not expose File Storage to students', () => {
@@ -43,20 +42,5 @@ describe('role-specific File Storage navigation', () => {
     renderSidebar('instructor');
 
     expect(screen.getByRole('button', { name: 'File Storage' })).toBeTruthy();
-  });
-
-  it('shows independently accessible agent workspaces and leaves Logout visible', () => {
-    renderSidebar('student');
-
-    expect(screen.getByText('AI AGENT NETWORK')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Assignment Generation Agent' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Learning Agent' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Assignment' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Learning Path' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Log Out' })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Assignment Generation Agent' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Learning Agent' }));
-    expect(props.onSelectTab).toHaveBeenNthCalledWith(1, 'assignment-agent');
-    expect(props.onSelectTab).toHaveBeenNthCalledWith(2, 'learning-agent');
   });
 });

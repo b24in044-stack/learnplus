@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useAuth } from '../../context/AuthContext';
 import { api } from '../../services/api';
-import { AnalyticsData, Course, LearningAssignmentHistory, StudyPlannerTask } from '../../types';
+import { AnalyticsData, Course, StudyPlannerTask } from '../../types';
 import { StudentDashboard } from './StudentDashboard';
 
 vi.mock('../../context/AuthContext', () => ({ useAuth: vi.fn() }));
@@ -12,8 +12,8 @@ vi.mock('../../services/api', () => ({
   api: {
     getCourses: vi.fn(),
     getAnalytics: vi.fn(),
+    getPracticeSummary: vi.fn(),
     getRecommendations: vi.fn(),
-    getLearningAssignmentHistory: vi.fn(),
     getStudyTasks: vi.fn(),
     toggleStudyTask: vi.fn(),
   },
@@ -58,22 +58,6 @@ const analytics: AnalyticsData = {
   weakTopics: [],
   conceptMasteryList: [],
 };
-const assignmentHistory: LearningAssignmentHistory = {
-  overview: {
-    totalAssignmentsCompleted: 0,
-    totalQuestionsAttempted: 0,
-    correctAnswers: 0,
-    overallAccuracy: null,
-    overallTopicMastery: [],
-    topicsRequiringImprovement: [],
-    strengths: [],
-    repeatedIncorrectTopics: [],
-    difficultyPerformance: [],
-    personalizedLearningPlan: [],
-    evidenceNote: '',
-  },
-  completedAssignments: [],
-};
 
 const localDateKey = (date: Date) =>
   `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -107,15 +91,36 @@ describe('student dashboard', () => {
     } as ReturnType<typeof useAuth>);
     vi.mocked(api.getCourses).mockResolvedValue(courses);
     vi.mocked(api.getAnalytics).mockResolvedValue(analytics);
+    vi.mocked(api.getPracticeSummary).mockResolvedValue({
+      revision: 'no-evidence', status: 'NOT_ELIGIBLE', pendingEvidence: false, performance: null,
+    });
     vi.mocked(api.getRecommendations).mockResolvedValue([]);
-    vi.mocked(api.getLearningAssignmentHistory).mockResolvedValue(assignmentHistory);
     vi.mocked(api.getStudyTasks).mockResolvedValue(initialTasks);
     vi.mocked(api.toggleStudyTask).mockResolvedValue([{ ...initialTasks[0], completed: true }]);
   });
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     vi.clearAllMocks();
+  });
+
+  it('refreshes pending AI practice on the home dashboard independently of institutional results', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.getPracticeSummary).mockResolvedValueOnce({
+      revision: 'first', status: 'PROCESSING', pendingEvidence: true, performance: null,
+    }).mockResolvedValueOnce({
+      revision: 'second', status: 'COMPLETED', pendingEvidence: false, performance: {
+        completedAssignments: 2, totalQuestions: 4, questionsAttempted: 3, correct: 1,
+        incorrect: 2, unanswered: 1, obtainedMarks: 1, maximumMarks: 4, accuracy: 25,
+      },
+    });
+    await act(async () => { render(<StudentDashboard onNavigate={vi.fn()} />); });
+    expect(screen.getByText('Learning evidence is processing.')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(screen.getByText(/2 eligible assignments · 25% accuracy/)).toBeTruthy();
+    expect(api.getAnalytics).toHaveBeenCalledOnce();
+    expect(api.getPracticeSummary).toHaveBeenCalledTimes(2);
   });
 
   it('renders learning metrics and courses from API data without inventing certificate totals', async () => {
@@ -127,37 +132,6 @@ describe('student dashboard', () => {
     expect(within(summary).getByText('1.5')).toBeTruthy();
     expect(within(summary).getByText('—')).toBeTruthy();
     expect(screen.getByText('Jordan Lee')).toBeTruthy();
-    expect(await screen.findByText('0 completed · accuracy not yet measured')).toBeTruthy();
-    expect(api.getLearningAssignmentHistory).toHaveBeenCalledTimes(1);
-  });
-
-  it('navigates from the dashboard to the real completed-assignment workspace', async () => {
-    const onNavigate = vi.fn();
-    render(<StudentDashboard onNavigate={onNavigate} />);
-    fireEvent.click(await screen.findByRole('button', { name: /Learning Agent/ }));
-    expect(onNavigate).toHaveBeenCalledWith('learning-agent');
-  });
-
-  it('shows completed assignment totals from the student learning history', async () => {
-    vi.mocked(api.getLearningAssignmentHistory).mockResolvedValue({
-      ...assignmentHistory,
-      overview: {
-        ...assignmentHistory.overview,
-        totalAssignmentsCompleted: 3,
-        overallAccuracy: 76,
-      },
-    });
-    render(<StudentDashboard onNavigate={vi.fn()} />);
-
-    expect(await screen.findByText('3 completed · 76% overall accuracy')).toBeTruthy();
-  });
-
-  it('keeps the rest of the dashboard available when assignment history fails', async () => {
-    vi.mocked(api.getLearningAssignmentHistory).mockRejectedValue(new Error('History unavailable'));
-    render(<StudentDashboard onNavigate={vi.fn()} />);
-
-    expect(await screen.findByText('Foundations of Computing')).toBeTruthy();
-    expect(await screen.findByText('Assignment history unavailable: History unavailable')).toBeTruthy();
   });
 
   it('persists task checkbox changes through the planner API', async () => {

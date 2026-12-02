@@ -32,6 +32,7 @@ function Harness() {
   return (
     <>
       <span>{auth.isAuthenticated ? `authenticated:${auth.user.id}` : 'signed out'}</span>
+      {auth.isPasswordRecovery && <span>Reset password</span>}
       <button onClick={auth.signOut}>Sign out</button>
     </>
   );
@@ -76,6 +77,19 @@ describe('Supabase session restoration', () => {
     await waitFor(() => expect(apiMock.clearUserData).toHaveBeenCalled());
     expect(apiMock.setToken).toHaveBeenLastCalledWith(null);
     expect(screen.getByText('signed out')).toBeTruthy();
+  });
+
+  it('keeps the password recovery form after the trusted profile loads and the session refreshes', async () => {
+    render(<AuthProvider><Harness /></AuthProvider>);
+    const session = { access_token: 'recovery-token', user: { id: 'user-1' } };
+    emitAuthEvent('PASSWORD_RECOVERY', session);
+    await screen.findByText('authenticated:user-1');
+    expect(screen.getByText('Reset password')).toBeTruthy();
+    emitAuthEvent('TOKEN_REFRESHED', { ...session, access_token: 'refreshed-token' });
+    await waitFor(() => expect(apiMock.getCurrentUser).toHaveBeenCalledTimes(2));
+    expect(screen.getByText('Reset password')).toBeTruthy();
+    emitAuthEvent('SIGNED_OUT', null);
+    await waitFor(() => expect(screen.queryByText('Reset password')).toBeNull());
   });
 
   it('ignores a profile response that completes after Supabase signs out', async () => {

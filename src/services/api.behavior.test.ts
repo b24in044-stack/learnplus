@@ -140,6 +140,33 @@ describe('API demo and failure behavior', () => {
     expect(message.agentSteps?.map((step) => step.layerName)).toEqual(['Coordinator', 'Tutor Agent']);
   });
 
+  it('preserves canonical execution steps and failed statuses beyond six entries', async () => {
+    vi.stubEnv('VITE_DEMO_MODE', 'false');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        id: 'assistant-1', session_id: 'session-1', content: 'Guidance',
+        timestamp: '2026-11-01T10:00:00Z',
+        agent_steps: [
+          ...Array.from({ length: 6 }, () => ({
+            agent_id: 'knowledge_graph', name: 'Knowledge Graph Agent', status: 'completed',
+          })),
+          { agent_id: 'recommendation', name: 'Recommendation Agent', status: 'failed' },
+          { agent_id: 'tutor', name: 'Tutor Agent', status: 'completed' },
+        ],
+      }),
+    }));
+    const client = new ApiClient();
+    client.setToken('supabase-access-token');
+
+    const message = await client.sendMessage('session-1', '/learning Help with loops');
+    expect(message.agentSteps).toHaveLength(8);
+    expect(message.agentSteps?.[6]).toMatchObject({
+      layerNumber: 7, layerName: 'Recommendation Agent', status: 'failed',
+    });
+    expect(message.agentSteps?.[7].layerName).toBe('Tutor Agent');
+  });
+
   it('requests document-grounded answers and exposes only returned source records', async () => {
     vi.stubEnv('VITE_DEMO_MODE', 'false');
     const fetchMock = vi.fn().mockResolvedValue({

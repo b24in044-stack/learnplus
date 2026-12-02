@@ -7,7 +7,7 @@ from postgrest.exceptions import APIError
 
 from ai_service.app.config import Settings
 from ai_service.app.errors import ConversationNotFoundError, ServiceUnavailableError
-from ai_service.app.supabase_client import create_user_supabase_client
+from ai_service.app.supabase_client import create_user_supabase_client, optional_row, response_data, response_rows
 
 
 class SupabaseConversationStore:
@@ -35,7 +35,7 @@ class SupabaseConversationStore:
             .maybe_single()
             .execute()
         )
-        conversation = response.data
+        conversation = optional_row(response)
         if not isinstance(conversation, dict):
             raise ConversationNotFoundError("Conversation was not found or is not accessible.")
         if conversation.get("owner_id") != self._user_id:
@@ -53,7 +53,7 @@ class SupabaseConversationStore:
             .limit(limit)
             .execute()
         )
-        rows = response.data if isinstance(response.data, list) else []
+        rows = response_rows(response)
         rows.reverse()
         return [
             {"role": item["role"], "content": item["content"]}
@@ -94,7 +94,7 @@ class SupabaseConversationStore:
             )
             .execute()
         )
-        return UUID(str(response.data))
+        return UUID(str(response_data(response)))
 
     async def save_turn(
         self,

@@ -573,12 +573,12 @@ Would you like me to generate a 3-question targeted drill so you can test your r
         }
       ],
       agentSteps: [
-        { layerNumber: 1, layerName: 'Perception & Ingestion', description: 'Parsed academic query; identified core domain: AVL Tree Rotations & Invariants.', durationMs: 42, status: 'completed' },
-        { layerNumber: 2, layerName: 'Memory & Context Framing', description: 'Retrieved student context (Alex Chen, scored 48% on AVL Quiz 4; weak topic recorded).', durationMs: 85, status: 'completed' },
-        { layerNumber: 3, layerName: 'Planning & Pedagogical Strategy', description: 'Selected comparative visual explanation: straight line (LL) vs zigzag (LR) with ASCII tree diagram.', durationMs: 110, status: 'completed' },
-        { layerNumber: 4, layerName: 'Execution & RAG Grounding', description: 'Vector match in Lecture-06-Self-Balancing-Binary-Trees.pdf (chunk 14, score: 0.96).', durationMs: 180, status: 'completed' },
-        { layerNumber: 5, layerName: 'Formative Assessment Generator', description: 'Prepared diagnostic follow-up question for active recall verification.', durationMs: 65, status: 'completed' },
-        { layerNumber: 6, layerName: 'Meta-Cognitive Self-Correction', description: 'Validated balance factor invariant math: verified BF(N) formulas and ASCII correctness.', durationMs: 38, status: 'completed' }
+        { layerNumber: 1, layerName: 'User Interface Layer', description: 'Parsed academic query; identified core domain: AVL Tree Rotations & Invariants.', durationMs: 42, status: 'completed' },
+        { layerNumber: 2, layerName: 'Multi-Agent Coordination Layer', description: 'Retrieved student context (Alex Chen, scored 48% on AVL Quiz 4; weak topic recorded).', durationMs: 85, status: 'completed' },
+        { layerNumber: 3, layerName: 'Learner Intelligence Layer', description: 'Selected comparative visual explanation: straight line (LL) vs zigzag (LR) with ASCII tree diagram.', durationMs: 110, status: 'completed' },
+        { layerNumber: 4, layerName: 'LLM + RAG Layer', description: 'Vector match in Lecture-06-Self-Balancing-Binary-Trees.pdf (chunk 14, score: 0.96).', durationMs: 180, status: 'completed' },
+        { layerNumber: 5, layerName: 'Knowledge & Data Layer', description: 'Associated the response with the example course material.', durationMs: 65, status: 'completed' },
+        { layerNumber: 6, layerName: 'System Infrastructure Layer', description: 'Recorded the example response and trace.', durationMs: 38, status: 'completed' }
       ]
     }
   ],
@@ -626,12 +626,12 @@ The memory address layout is always strictly:
         }
       ],
       agentSteps: [
-        { layerNumber: 1, layerName: 'Perception & Ingestion', description: 'Extracted query parameters: cache capacity, block size, associativity.', durationMs: 35, status: 'completed' },
-        { layerNumber: 2, layerName: 'Memory & Context Framing', description: 'Contextualized with CS 305 syllabus and recent cache quiz results.', durationMs: 60, status: 'completed' },
-        { layerNumber: 3, layerName: 'Planning & Pedagogical Strategy', description: 'Structured step-by-step formula breakdown with worked example.', durationMs: 95, status: 'completed' },
-        { layerNumber: 4, layerName: 'Execution & RAG Grounding', description: 'Retrieved Section 2.1 from Chapter-09 reference text.', durationMs: 140, status: 'completed' },
-        { layerNumber: 5, layerName: 'Formative Assessment Generator', description: 'Formulated bit summation verification check: 52 + 6 + 6 = 64.', durationMs: 50, status: 'completed' },
-        { layerNumber: 6, layerName: 'Meta-Cognitive Self-Correction', description: 'Self-corrected arithmetic: confirmed power of 2 factorization.', durationMs: 30, status: 'completed' }
+        { layerNumber: 1, layerName: 'User Interface Layer', description: 'Extracted query parameters: cache capacity, block size, associativity.', durationMs: 35, status: 'completed' },
+        { layerNumber: 2, layerName: 'Multi-Agent Coordination Layer', description: 'Contextualized with CS 305 syllabus and recent cache quiz results.', durationMs: 60, status: 'completed' },
+        { layerNumber: 3, layerName: 'Learner Intelligence Layer', description: 'Structured step-by-step formula breakdown with worked example.', durationMs: 95, status: 'completed' },
+        { layerNumber: 4, layerName: 'LLM + RAG Layer', description: 'Retrieved Section 2.1 from Chapter-09 reference text.', durationMs: 140, status: 'completed' },
+        { layerNumber: 5, layerName: 'Knowledge & Data Layer', description: 'Associated the response with the example cache chapter.', durationMs: 50, status: 'completed' },
+        { layerNumber: 6, layerName: 'System Infrastructure Layer', description: 'Recorded the example response and trace.', durationMs: 30, status: 'completed' }
       ]
     }
   ]

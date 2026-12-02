@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import ExcelJS from 'exceljs';
 import {
   getStudentAcademicContext,
   getStudentDocumentDownload,
@@ -26,6 +25,10 @@ import {
   notifyUsers,
   writeAuditLog,
 } from './supabase.js';
+import {
+  normalizeOfficialExamQuestions,
+  normalizeOfficialMarksCsv,
+} from './official-marks.js';
 
 const now = () => new Date();
 const asDate = (value) => value?.toDate ? value.toDate() : value ? new Date(value) : null;
@@ -46,6 +49,7 @@ const courseMaterialMimeTypes = {
   pdf: { mimeType: 'application/pdf', fileType: 'pdf', valid: (buffer) => buffer.subarray(0, 5).toString('ascii') === '%PDF-' },
   txt: { mimeType: 'text/plain', fileType: 'text', valid: isValidTextFile },
   md: { mimeType: 'text/markdown', fileType: 'markdown', valid: isValidTextFile },
+  docx: { mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', fileType: 'docx', valid: (buffer) => buffer.subarray(0, 2).toString('hex') === '504b' },
 };
 const dateValue = (record, field) => asDate(record[field])?.getTime() || 0;
 const sortByDate = (records, field, direction = 'asc') => records.sort((left, right) =>
@@ -74,346 +78,291 @@ const optionalText = (value, label, max) => {
   }
   return value.trim();
 };
-async function fetchAttendanceRows(queryFactory, pageSize = 500) {
-  const rows = [];
-  for (let offset = 0; ; offset += pageSize) {
-    const { data, error } = await queryFactory().range(offset, offset + pageSize - 1);
-    if (error) throw error;
-    rows.push(...(data || []));
-    if ((data || []).length < pageSize) return rows;
-  }
-}
 const attendanceStatuses = new Set(['present', 'absent', 'late', 'excused']);
-const attendanceUploadMaxRows = 500;
-
-function parseAttendanceCsv(buffer) {
-  let text;
-  try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(buffer).replace(/^\uFEFF/, '');
-  } catch {
-    throw fail(400, 'The CSV file must contain valid UTF-8 text.');
+function normalizeAttendanceRecords(value) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 500) {
+    throw fail(400, 'Attendance records must contain between 1 and 500 students.');
   }
-  if (!text.trim()) throw fail(400, 'The attendance file is empty.');
-
-  const rows = [];
-  let row = [];
-  let field = '';
-  let quoted = false;
-  let closedQuote = false;
-  for (let index = 0; index < text.length; index += 1) {
-    const character = text[index];
-    if (quoted) {
-      if (character === '"' && text[index + 1] === '"') {
-        field += '"';
-        index += 1;
-      } else if (character === '"') {
-        quoted = false;
-        closedQuote = true;
-      } else {
-        field += character;
-      }
-      continue;
-    }
-    if (character === '"' && field === '' && !closedQuote) {
-      quoted = true;
-    } else if (character === ',' || character === '\t') {
-      row.push(field);
-      field = '';
-      closedQuote = false;
-    } else if (character === '\n' || character === '\r') {
-      if (character === '\r' && text[index + 1] === '\n') index += 1;
-      row.push(field);
-      if (row.some((value) => value.trim())) rows.push(row);
-      row = [];
-      field = '';
-      closedQuote = false;
-    } else if (closedQuote && !/\s/.test(character)) {
-      throw fail(400, 'The CSV contains unexpected characters after a quoted value.');
-    } else {
-      field += character;
-    }
+  const rows = value.map((record) => ({
+    studentId: requireUuid(record?.studentId, 'Student ID'),
+    status: record?.status,
+  }));
+  if (new Set(rows.map((row) => row.studentId)).size !== rows.length) {
+    throw fail(400, 'Duplicate students are not allowed.');
   }
-  if (quoted) throw fail(400, 'The CSV contains an unterminated quoted value.');
-  if (field || row.length) {
-    row.push(field);
-    if (row.some((value) => value.trim())) rows.push(row);
+  if (rows.some((row) => !attendanceStatuses.has(row.status))) {
+    throw fail(400, 'Each attendance status must be valid.');
   }
   return rows;
 }
-
-function attendanceHeaderIndex(header, aliases) {
-  return header.findIndex((value) => aliases.includes(String(value).trim().toLowerCase().replace(/[\s_-]+/g, ' ')));
+function throwAttendanceRpcError(error) {
+  if (error?.code === '23505') throw fail(409, 'An attendance session already exists for this course, date, and lecture title.');
+  if (error?.code === '42501') throw fail(403, 'You are not authorized to manage attendance for this course.');
+  if (error?.code === '22023') throw fail(400, error.message || 'Attendance data is invalid.');
+  throw error;
 }
-
-export async function parseAttendanceUpload(file, roster) {
-  if (!file || !Buffer.isBuffer(file.buffer) || !file.buffer.length) {
-    throw fail(400, 'Choose a non-empty CSV or XLSX attendance file.');
-  }
-  const extension = file.originalname?.split('.').pop()?.toLowerCase();
-  let rows;
-  if (extension === 'csv' && ['text/csv', 'application/csv', 'application/vnd.ms-excel', 'text/plain'].includes(file.mimetype)) {
-    rows = parseAttendanceCsv(file.buffer);
-  } else if (extension === 'xlsx'
-    && ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/octet-stream'].includes(file.mimetype)
-    && file.buffer.subarray(0, 2).toString('ascii') === 'PK') {
-    try {
-      const workbook = new ExcelJS.Workbook();
-      await workbook.xlsx.load(file.buffer);
-      const worksheet = workbook.worksheets[0];
-      if (!worksheet) throw fail(400, 'The XLSX workbook does not contain a worksheet.');
-      rows = [];
-      worksheet.eachRow({ includeEmpty: false }, (excelRow) => {
-        rows.push(excelRow.values.slice(1).map((value) => (
-          value && typeof value === 'object'
-            ? (typeof value.text === 'string' ? value.text : value.result ?? '')
-            : value == null ? '' : String(value)
-        )));
-      });
-    } catch (error) {
-      if (Number.isInteger(error?.status)) throw error;
-      throw fail(400, 'The XLSX file could not be read. Use a valid .xlsx workbook.');
-    }
-  } else {
-    throw fail(415, 'Only CSV and XLSX attendance files are supported; legacy XLS is not supported.');
-  }
-  if (!rows.length) throw fail(400, 'The attendance file is empty.');
-  if (rows.length - 1 > attendanceUploadMaxRows) {
-    throw fail(413, `Attendance files may contain at most ${attendanceUploadMaxRows} student rows.`);
-  }
-
-  const header = rows[0].map((value) => String(value ?? '').trim().toLowerCase().replace(/[\s_-]+/g, ' '));
-  const studentIndex = attendanceHeaderIndex(header, ['student id', 'studentid', 'email']);
-  const statusIndex = attendanceHeaderIndex(header, ['attendance status', 'status']);
-  if (studentIndex < 0 || statusIndex < 0 || studentIndex === statusIndex) {
-    throw fail(400, 'The file must include Student ID and Attendance Status columns.');
-  }
-  const uploadRows = rows.slice(1).map((values, index) => ({
-    rowNumber: index + 2,
-    studentIdentifier: String(values[studentIndex] ?? '').trim(),
-    requestedStatus: String(values[statusIndex] ?? '').trim(),
-  }));
-  return previewAttendanceRows(uploadRows, roster);
+function throwOfficialMarksRpcError(error) {
+  if (error?.code === '42501') throw fail(403, 'You are not authorized to manage this examination.');
+  if (error?.code === 'P0002') throw fail(404, 'Examination not found.');
+  if (error?.code === '22023') throw fail(400, error.message || 'Official marks data is invalid.');
+  if (error?.code === '23505') throw fail(409, 'This official marks operation has already been recorded.');
+  throw error;
 }
-
-function previewAttendanceRows(uploadRows, roster) {
-  const byIdentifier = new Map();
-  for (const student of roster) {
-    const identifiersForStudent = new Set();
-    for (const identifier of [student.student_id, student.studentCode, student.email]) {
-      if (typeof identifier !== 'string' || !identifier.trim()) continue;
-      const key = identifier.trim().toLowerCase();
-      if (identifiersForStudent.has(key)) continue;
-      identifiersForStudent.add(key);
-      const matches = byIdentifier.get(key) || [];
-      matches.push(student);
-      byIdentifier.set(key, matches);
-    }
-
-  }
-
-  const rows = uploadRows.map((uploadRow) => {
-    const matches = byIdentifier.get(uploadRow.studentIdentifier.toLowerCase()) || [];
-    const student = matches.length === 1 ? matches[0] : null;
-    const status = uploadRow.requestedStatus.toLowerCase();
-    const issues = [];
-    if (!uploadRow.studentIdentifier) issues.push('Student ID is required.');
-    else if (!matches.length) issues.push('Student ID is unknown or not enrolled in this course.');
-    else if (matches.length > 1) issues.push('Student ID matches more than one enrolled student.');
-    if (!attendanceStatuses.has(status)) issues.push('Status must be Present, Absent, Late, or Excused.');
-    return {
-      rowNumber: uploadRow.rowNumber,
-      studentId: student?.student_id || null,
-      studentCode: student?.studentCode || null,
-      studentName: student?.studentName || student?.email || 'Unknown student',
-      email: student?.email || '',
-      status,
-      issues,
-    };
-  });
-
-  const rowsByStudent = new Map();
-  for (const row of rows) {
-    if (!row.studentId) continue;
-    const duplicates = rowsByStudent.get(row.studentId) || [];
-    duplicates.push(row);
-    rowsByStudent.set(row.studentId, duplicates);
-  }
-  for (const duplicates of rowsByStudent.values()) {
-    if (duplicates.length > 1) {
-      duplicates.forEach((row) => row.issues.push('Duplicate student ID appears more than once.'));
-    }
-  }
-
-  const includedStudents = new Set(rows.filter((row) => row.studentId).map((row) => row.studentId));
-  for (const student of roster) {
-    if (!includedStudents.has(student.student_id)) {
-      rows.push({
-        rowNumber: null,
-        studentId: student.student_id,
-        studentCode: student.studentCode || null,
-        studentName: student.studentName || student.email || 'Student',
-        email: student.email || '',
-        status: '',
-        issues: ['Student is missing from the attendance file.'],
-      });
-    }
-  }
-
+async function getAuthorizedOfficialExam(user, examinationId) {
+  const { data: examination, error } = await getAdminSupabaseClient()
+    .from('official_examinations').select('*').eq('id', examinationId).maybeSingle();
+  if (error) throw error;
+  if (!examination) throw fail(404, 'Examination not found.');
+  await requireCourseAccess(user, examination.course_id);
+  return examination;
+}
+function officialExamPublicRecord(record) {
   return {
-    totalRows: uploadRows.length,
-    validCount: rows.filter((row) => row.issues.length === 0).length,
-    invalidCount: rows.filter((row) => row.issues.length > 0).length,
-    duplicateCount: rows.filter((row) => row.issues.some((issue) => issue.startsWith('Duplicate'))).length,
-    unknownCount: rows.filter((row) => row.issues.some((issue) => issue.startsWith('Student ID is unknown'))).length,
-    rows,
-    validRecords: rows.filter((row) => row.issues.length === 0).map((row) => ({
-      studentId: row.studentId,
-      status: row.status,
-    })),
+    id: record.id,
+    courseId: record.course_id,
+    title: record.title,
+    examinationType: record.examination_type,
+    maximumMarks: Number(record.maximum_marks),
+    questionPaperId: record.question_paper_id || null,
+    status: record.status,
+    publishedAt: record.published_at || null,
+    createdAt: record.created_at,
   };
 }
-
-export function validateAttendanceRecords(records) {
-  if (!Array.isArray(records) || records.length === 0 || records.length > 500) {
-    throw fail(400, 'Attendance records are required and may not exceed 500 students.');
-  }
-  const seen = new Set();
-  return records.map((record) => {
-    const studentId = requireUuid(record?.studentId, 'Student ID');
-    if (seen.has(studentId)) throw fail(400, 'Duplicate students are not allowed.');
-    seen.add(studentId);
-    if (!attendanceStatuses.has(record?.status)) throw fail(400, 'Each attendance status must be valid.');
-    return { studentId, status: record.status };
-  });
-}
-
-function attendanceCsvCell(value) {
-  const text = String(value ?? '');
-  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-}
-
-function isMissingAttendanceProfileColumn(error) {
-  return error?.code === '42703'
-    || error?.code === 'PGRST204'
-    || (typeof error?.message === 'string' && /column .* does not exist/i.test(error.message));
-}
-
-export async function loadAttendanceRosterFromDatabase(adminClient, courseId, courseInstitutionId) {
-  const { data: enrollments, error: enrollmentError } = await adminClient.from('enrollments')
-    .select('student_id,status')
-    .eq('course_id', courseId);
+async function listOfficialStudentResults(studentId) {
+  const client = getAdminSupabaseClient();
+  const { data: enrollments, error: enrollmentError } = await client
+    .from('enrollments').select('course_id,status').eq('student_id', studentId)
+    .in('status', ['active', 'enrolled', 'completed']).limit(100);
   if (enrollmentError) throw enrollmentError;
+  const courseIds = [...new Set((enrollments || []).map((row) => row.course_id).filter(Boolean))];
+  if (!courseIds.length) return [];
 
-  const studentIds = [...new Set((enrollments || [])
-    .filter((enrollment) => ['active', 'enrolled'].includes(String(enrollment.status || '').toLowerCase()))
-    .map((enrollment) => enrollment.student_id)
-    .filter((studentId) => typeof studentId === 'string' && studentId))];
-  if (!studentIds.length) return [];
+  const { data: examinations, error: examinationError } = await client
+    .from('official_examinations')
+    .select('id,course_id,title,examination_type,maximum_marks,published_at')
+    .in('course_id', courseIds).eq('status', 'published')
+    .order('published_at', { ascending: false }).limit(500);
+  if (examinationError) throw examinationError;
+  if (!examinations?.length) return [];
+  const examinationIds = examinations.map((exam) => exam.id);
+  const [{ data: marks, error: marksError }, { data: questions, error: questionsError },
+    { data: courses, error: coursesError }] = await Promise.all([
+    client.from('official_exam_marks')
+      .select('id,examination_id,student_id,marks,question_marks,updated_at')
+      .eq('student_id', studentId).in('examination_id', examinationIds),
+    client.from('official_exam_questions')
+      .select('id,examination_id,question_number,maximum_marks,course_unit_id,course_outcome_id,topic_id,topic_title,mapping_confirmed')
+      .in('examination_id', examinationIds),
+    client.from('courses').select('id,code,title').in('id', courseIds),
+  ]);
+  if (marksError) throw marksError;
+  if (questionsError) throw questionsError;
+  if (coursesError) throw coursesError;
 
-  let response = await adminClient.from('profiles')
-    .select('id,email,role,institution_id,full_name,student_id')
-    .in('id', studentIds);
-  if (response.error && isMissingAttendanceProfileColumn(response.error)) {
-    response = await adminClient.from('profiles')
-      .select('id,email,role,institution_id')
-      .in('id', studentIds);
-  }
-  if (response.error) throw response.error;
+  const unitIds = [...new Set((questions || []).map((row) => row.course_unit_id).filter(Boolean))];
+  const outcomeIds = [...new Set((questions || []).map((row) => row.course_outcome_id).filter(Boolean))];
+  const [{ data: units, error: unitsError }, { data: outcomes, error: outcomesError }] = await Promise.all([
+    unitIds.length
+      ? client.from('course_units').select('id,title,unit_number').in('id', unitIds)
+      : Promise.resolve({ data: [], error: null }),
+    outcomeIds.length
+      ? client.from('course_outcomes').select('id,code,description').in('id', outcomeIds)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+  if (unitsError) throw unitsError;
+  if (outcomesError) throw outcomesError;
 
-  const profilesById = new Map((response.data || [])
-    .filter((profile) => profile.role === 'student'
-      && (!courseInstitutionId || profile.institution_id === courseInstitutionId))
-    .map((profile) => [profile.id, profile]));
-  return studentIds.flatMap((studentId) => {
-    const profile = profilesById.get(studentId);
-    if (!profile) return [];
+  const courseById = new Map((courses || []).map((course) => [course.id, course]));
+  const examById = new Map(examinations.map((exam) => [exam.id, exam]));
+  const questionById = new Map((questions || []).map((question) => [question.id, question]));
+  const unitById = new Map((units || []).map((unit) => [unit.id, unit]));
+  const outcomeById = new Map((outcomes || []).map((outcome) => [outcome.id, outcome]));
+  return (marks || []).flatMap((mark) => {
+    const exam = examById.get(mark.examination_id);
+    if (!exam) return [];
+    const examQuestions = (questions || []).filter((question) => question.examination_id === exam.id);
+    const questionMarks = Array.isArray(mark.question_marks) ? mark.question_marks : [];
+    const hasConfirmedMappings = questionMarks.length > 0
+      && examQuestions.length === questionMarks.length
+      && new Set(questionMarks.map((entry) => entry.question_id)).size === examQuestions.length
+      && questionMarks.every((entry) => {
+        const question = questionById.get(entry.question_id);
+        return question?.examination_id === exam.id
+          && question.mapping_confirmed === true && unitById.has(question.course_unit_id);
+      });
+    const questionResults = hasConfirmedMappings ? questionMarks.map((entry) => {
+      const question = questionById.get(entry.question_id);
+      const unit = unitById.get(question.course_unit_id);
+      const outcome = question.course_outcome_id ? outcomeById.get(question.course_outcome_id) : null;
+      return {
+        questionNumber: question.question_number,
+        marks: Number(entry.marks),
+        maximumMarks: Number(question.maximum_marks),
+        courseUnitId: question.course_unit_id,
+        courseUnitTitle: unit?.title || '',
+        topicId: question.topic_id || null,
+        topicTitle: question.topic_title || null,
+        courseOutcomeId: question.course_outcome_id || null,
+        courseOutcomeCode: outcome?.code || null,
+      };
+    }).sort((left, right) => left.questionNumber - right.questionNumber) : [];
+    const course = courseById.get(exam.course_id);
+    const topicTotals = new Map();
+    const outcomeTotals = new Map();
+    for (const question of questionResults) {
+      if (question.topicId && question.topicTitle) {
+        const current = topicTotals.get(question.topicId) || {
+          topicId: question.topicId, topicTitle: question.topicTitle, marks: 0, maximumMarks: 0,
+        };
+        current.marks += question.marks;
+        current.maximumMarks += question.maximumMarks;
+        topicTotals.set(question.topicId, current);
+      }
+      if (question.courseOutcomeId && question.courseOutcomeCode) {
+        const current = outcomeTotals.get(question.courseOutcomeId) || {
+          courseOutcomeId: question.courseOutcomeId, courseOutcomeCode: question.courseOutcomeCode,
+          marks: 0, maximumMarks: 0,
+        };
+        current.marks += question.marks;
+        current.maximumMarks += question.maximumMarks;
+        outcomeTotals.set(question.courseOutcomeId, current);
+      }
+    }
     return [{
-      student_id: studentId,
-      studentCode: typeof profile.student_id === 'string' && profile.student_id.trim()
-        ? profile.student_id.trim()
-        : studentId,
-      studentName: typeof profile.full_name === 'string' && profile.full_name.trim()
-        ? profile.full_name.trim()
-        : (typeof profile.email === 'string' ? profile.email : 'Student'),
-      email: typeof profile.email === 'string' ? profile.email : '',
+      id: mark.id,
+      examinationId: exam.id,
+      examinationTitle: exam.title,
+      examinationType: exam.examination_type,
+      courseId: exam.course_id,
+      courseCode: course?.code || '',
+      courseTitle: course?.title || '',
+      marks: Number(mark.marks),
+      maximumMarks: Number(exam.maximum_marks),
+      percentage: Number(exam.maximum_marks) > 0
+        ? Number(((Number(mark.marks) / Number(exam.maximum_marks)) * 100).toFixed(2))
+        : null,
+      publishedAt: exam.published_at,
+      questionResults,
+      topicResults: [...topicTotals.values()].map((topic) => ({
+        ...topic,
+        percentage: topic.maximumMarks > 0
+          ? Number(((topic.marks / topic.maximumMarks) * 100).toFixed(2))
+          : null,
+      })),
+      outcomeResults: [...outcomeTotals.values()].map((outcome) => ({
+        ...outcome,
+        percentage: outcome.maximumMarks > 0
+          ? Number(((outcome.marks / outcome.maximumMarks) * 100).toFixed(2))
+          : null,
+      })),
+      topicEvidenceAvailable: topicTotals.size > 0,
     }];
   });
 }
-
-async function loadAttendanceRoster(user, courseId) {
-  await requireAcademicCourseAccess(user, courseId);
-  const adminClient = getAdminSupabaseClient();
-  const { data: course, error: courseError } = await adminClient.from('courses')
-    .select('institution_id').eq('id', courseId).maybeSingle();
-  if (courseError) throw courseError;
-  if (!course) throw fail(404, 'Course not found or unavailable to this account.');
-  return loadAttendanceRosterFromDatabase(adminClient, courseId, course.institution_id);
-}
-
-async function loadAttendanceSessionRecords(sessionId) {
-  const adminClient = getAdminSupabaseClient();
-  let response = await adminClient.from('attendance_records')
-    .select('id,student_id,status,marked_by,marked_at,profiles!inner(id,email,full_name,student_id)')
-    .eq('session_id', sessionId)
-    .order('student_id');
-  if (response.error && isMissingAttendanceProfileColumn(response.error)) {
-    response = await adminClient.from('attendance_records')
-      .select('id,student_id,status,marked_by,marked_at,profiles!inner(id,email)')
-      .eq('session_id', sessionId)
-      .order('student_id');
+async function uploadOfficialQuestionPaper(user, examinationId, file) {
+  const examination = await getAuthorizedOfficialExam(user, examinationId);
+  if (examination.status !== 'draft') {
+    throw fail(409, 'Question papers cannot be changed after publication.');
   }
-  if (response.error) throw response.error;
-  return (response.data || []).map((row) => {
-    const profile = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
-    return {
-      id: row.id,
-      student_id: row.student_id,
-      status: row.status,
-      marked_by: row.marked_by,
-      marked_at: row.marked_at,
-      studentCode: typeof profile?.student_id === 'string' ? profile.student_id.trim() : '',
-      studentName: typeof profile?.full_name === 'string' ? profile.full_name.trim() : '',
-      email: typeof profile?.email === 'string' ? profile.email : '',
-    };
+  const client = getAdminSupabaseClient();
+  const { data: existingMarks, error: marksError } = await client
+    .from('official_exam_marks').select('id').eq('examination_id', examinationId).limit(1);
+  if (marksError) throw marksError;
+  if (existingMarks?.length) throw fail(409, 'Question papers cannot be changed after marks are imported.');
+  const fileType = validateCourseMaterialFile(file);
+  const paperId = randomUUID();
+  const bucket = 'course-materials';
+  const objectPath = `courses/${examination.course_id}/examinations/${examinationId}/${paperId}.${fileType.extension}`;
+  const { error: uploadError } = await client.storage.from(bucket).upload(objectPath, file.buffer, {
+    contentType: fileType.mimeType,
+    upsert: false,
   });
-}
+  if (uploadError) throw uploadError;
 
-function validAttendanceDate(value) {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const parsed = new Date(`${value}T00:00:00.000Z`);
-  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
-}
-
-async function attendanceTemplate(roster, format) {
-  if (format === 'csv') {
-    const lines = [
-      ['Student ID', 'Attendance Status'].map(attendanceCsvCell).join(','),
-      ...roster.map((student) => [
-        student.studentCode || student.student_id,
-        '',
-      ].map(attendanceCsvCell).join(',')),
-    ];
-    return Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
-  }
-  const workbook = new ExcelJS.Workbook();
-  const worksheet = workbook.addWorksheet('Attendance');
-  worksheet.columns = [
-    { header: 'Student ID', key: 'studentId', width: 24 },
-    { header: 'Attendance Status', key: 'status', width: 24 },
-  ];
-  roster.forEach((student) => worksheet.addRow({
-    studentId: student.studentCode || student.student_id,
-    status: '',
-  }));
-  worksheet.getColumn(1).numFmt = '@';
-  for (let rowNumber = 2; rowNumber <= worksheet.rowCount; rowNumber += 1) {
-    worksheet.getCell(rowNumber, 2).dataValidation = {
-      type: 'list',
-      allowBlank: false,
-      formulae: ['"present,absent,late,excused"'],
+  try {
+    const { data: course, error: courseError } = await client.from('courses')
+      .select('subject_id').eq('id', examination.course_id).maybeSingle();
+    if (courseError) throw courseError;
+    if (!course) throw fail(404, 'Course not found.');
+    const title = requireText(file.originalname?.split(/[\\/]/).pop(), 'Question paper filename', 200);
+    const { error: paperError } = await client.from('examination_papers').insert({
+      id: paperId,
+      course_id: examination.course_id,
+      subject_id: course.subject_id || null,
+      owner_id: user.id,
+      title,
+      examination_type: examination.examination_type,
+      bucket_id: bucket,
+      object_path: objectPath,
+      file_type: fileType.fileType,
+      file_size_bytes: file.buffer.length,
+      published: false,
+      publication_status: 'draft',
+      metadata: { official_examination_id: examinationId },
+    });
+    if (paperError) throw paperError;
+    const { data: updatedExam, error: updateError } = await client.from('official_examinations')
+      .update({ question_paper_id: paperId, updated_at: now().toISOString() })
+      .eq('id', examinationId).eq('status', 'draft').select('id').maybeSingle();
+    if (updateError) throw updateError;
+    if (!updatedExam) throw fail(409, 'The examination changed while the question paper was uploaded.');
+    return {
+      paperId,
+      examinationId,
+      fileName: title,
+      fileType: fileType.fileType,
+      fileSizeBytes: file.buffer.length,
     };
+  } catch (error) {
+    const { error: paperCleanupError } = await client.from('examination_papers').delete().eq('id', paperId);
+    if (paperCleanupError) {
+      console.error('Official question paper metadata cleanup failed:', paperCleanupError.code || 'database_error');
+    }
+    const { error: storageCleanupError } = await client.storage.from(bucket).remove([objectPath]);
+    if (storageCleanupError) {
+      console.error('Official question paper storage cleanup failed:', storageCleanupError.message || 'storage_error');
+    }
+    throw error;
   }
-  return Buffer.from(await workbook.xlsx.writeBuffer());
+}
+export function calculateRequiredAttendanceClasses(attended, total, minimumPercentage) {
+  if (!Number.isFinite(attended) || !Number.isFinite(total) || total < 0
+    || !Number.isFinite(minimumPercentage) || minimumPercentage <= 0 || minimumPercentage > 100) {
+    return null;
+  }
+  if (total === 0 || attended / total * 100 >= minimumPercentage) return 0;
+  if (minimumPercentage === 100) return null;
+  return Math.ceil((minimumPercentage * total - 100 * attended) / (100 - minimumPercentage));
+}
+async function getAttendanceInstitutionId(user, courseId = null) {
+  if (user.role === 'admin') {
+    if (!user.institutionId) throw fail(403, 'Assign this administrator to an institution first.');
+    return user.institutionId;
+  }
+  const client = getAdminSupabaseClient();
+  if (courseId) {
+    await requireAcademicCourseAccess(user, courseId);
+    const { data, error } = await client.from('courses')
+      .select('institution_id').eq('id', courseId).maybeSingle();
+    if (error) throw error;
+    if (!data?.institution_id) throw fail(404, 'Course institution was not found.');
+    return data.institution_id;
+  }
+  const { data, error } = await client.from('profiles')
+    .select('institution_id').eq('id', user.id).maybeSingle();
+  if (error) throw error;
+  if (!data?.institution_id) throw fail(403, 'Assign this account to an institution first.');
+  return data.institution_id;
+}
+async function refreshAttendanceShortages(client, courseId) {
+  const { error } = await client.rpc('refresh_attendance_shortage_notifications', {
+    target_course_id: courseId,
+  });
+  if (error) {
+    console.error('Attendance saved, but shortage notification refresh failed:', error.code || 'database_error');
+    throw fail(503, 'Attendance was saved, but shortage notifications could not be refreshed. Contact the administrator before retrying.');
+  }
 }
 
 export function validateCourseMaterialCategory(category) {
@@ -421,6 +370,53 @@ export function validateCourseMaterialCategory(category) {
     throw fail(400, 'Select a valid course material category.');
   }
   return category;
+}
+
+export function buildCourseAcademicPayload(resource, courseId, user, body = {}) {
+  const builders = {
+    outcomes: () => ({
+      course_id: courseId,
+      code: requireText(body.code, 'Outcome code', 80),
+      description: requireText(body.description, 'Outcome description', 2000),
+      display_order: Number.isInteger(body.displayOrder) && body.displayOrder >= 0 ? body.displayOrder : 0,
+    }),
+    units: () => ({
+      course_id: courseId,
+      unit_number: Number.isInteger(body.unitNumber) && body.unitNumber > 0 ? body.unitNumber : null,
+      title: requireText(body.title, 'Unit title', 200),
+      description: typeof body.description === 'string' ? body.description.trim().slice(0, 2000) : '',
+      display_order: Number.isInteger(body.displayOrder) && body.displayOrder >= 0 ? body.displayOrder : 0,
+    }),
+    schedules: () => ({
+      course_id: courseId,
+      faculty_id: user.id,
+      title: requireText(body.title, 'Schedule title', 200),
+      starts_at: body.startsAt,
+      ends_at: body.endsAt,
+      location: typeof body.location === 'string' ? body.location.trim().slice(0, 300) : '',
+      meeting_url: typeof body.meetingUrl === 'string' ? body.meetingUrl.trim().slice(0, 1000) : null,
+    }),
+    announcements: () => ({
+      course_id: courseId,
+      author_id: user.id,
+      title: requireText(body.title, 'Announcement title', 200),
+      content: requireText(body.content, 'Announcement content', 10000),
+      status: body.status === 'published' ? 'published' : 'draft',
+      published_at: body.status === 'published' ? new Date().toISOString() : null,
+    }),
+    assignments: () => ({
+      course_id: courseId,
+      created_by: user.id,
+      title: requireText(body.title, 'Assignment title', 200),
+      description: typeof body.description === 'string' ? body.description.trim().slice(0, 10000) : '',
+      due_at: body.dueAt || null,
+      max_points: Number.isFinite(Number(body.maxPoints)) && Number(body.maxPoints) > 0 ? Number(body.maxPoints) : 100,
+      status: body.status === 'published' ? 'published' : 'draft',
+    }),
+  };
+  const buildPayload = builders[resource];
+  if (!buildPayload) throw fail(400, 'Select a valid academic resource.');
+  return buildPayload();
 }
 
 export function createCourseMaterialObjectPath(courseId, userId) {
@@ -432,7 +428,7 @@ export function validateCourseMaterialFile(file) {
   const extension = file.originalname?.split('.').pop()?.toLowerCase();
   const fileType = courseMaterialMimeTypes[extension];
   if (!fileType || file.mimetype !== fileType.mimeType || !fileType.valid(file.buffer)) {
-    throw fail(415, 'Allowed files are valid PDF, TXT, or Markdown documents.');
+    throw fail(415, 'Allowed files are valid PDF, DOCX, TXT, or Markdown documents.');
   }
   if (!file.buffer.length || file.buffer.length > 10 * 1024 * 1024) {
     throw fail(413, 'Course materials must be between 1 byte and 10 MB.');
@@ -443,7 +439,7 @@ export function validateCourseMaterialFile(file) {
 function publicCourseMaterial(record, courseCode = '', document = null) {
   const metadata = record.metadata && typeof record.metadata === 'object' ? record.metadata : {};
   const category = courseMaterialCategories.has(metadata.category) ? metadata.category : 'other';
-  const fileTypes = { pdf: 'pdf', txt: 'text', md: 'markdown', text: 'text', markdown: 'markdown' };
+  const fileTypes = { pdf: 'pdf', docx: 'docx', txt: 'text', md: 'markdown', text: 'text', markdown: 'markdown' };
   return {
     id: record.id,
     documentId: record.documentId || null,
@@ -483,24 +479,13 @@ async function uploadCourseMaterial(user, courseId, file, body = {}) {
   const bucket = 'course-materials';
   const objectPath = createCourseMaterialObjectPath(courseId, user.id);
   const documentId = randomUUID();
+  const published = body.publish !== 'false';
   const { error: uploadError } = await client.storage.from(bucket).upload(objectPath, file.buffer, {
     contentType: type.mimeType,
     upsert: false,
   });
-  if (uploadError) {
-    const httpStatus = Number(uploadError.status ?? uploadError.statusCode);
-    console.error(JSON.stringify({
-      event: 'course_material_upload_failed',
-      stage: 'storage_upload',
-      error_code: /^[A-Za-z0-9._/-]{1,80}$/.test(String(uploadError.code || ''))
-        ? String(uploadError.code)
-        : 'unknown',
-      http_status: Number.isInteger(httpStatus) ? httpStatus : null,
-    }));
-    throw uploadError;
-  }
+  if (uploadError) throw uploadError;
 
-  let stage = 'document_metadata_insert';
   try {
     const metadata = {
       category,
@@ -518,11 +503,10 @@ async function uploadCourseMaterial(user, courseId, file, body = {}) {
       object_path: objectPath,
       status: 'uploaded',
       visibility: 'course',
-      published: true,
+      published,
       metadata: { category },
     });
     if (documentError) throw documentError;
-    stage = 'material_metadata_insert';
     const { data, error } = await client.from('course_materials').insert({
       course_id: courseId,
       subject_id: course.subjectId || null,
@@ -535,9 +519,9 @@ async function uploadCourseMaterial(user, courseId, file, body = {}) {
       bucket_id: bucket,
       object_path: objectPath,
       file_size_bytes: file.buffer.length,
-      published: true,
-      publication_status: 'published',
-      published_at: now().toISOString(),
+      published,
+      publication_status: published ? 'published' : 'draft',
+      published_at: published ? now().toISOString() : null,
       metadata,
     }).select('id,course_id,document_id,title,description,file_type,file_size_bytes,published,publication_status,metadata,created_at').single();
     if (error) throw error;
@@ -556,16 +540,6 @@ async function uploadCourseMaterial(user, courseId, file, body = {}) {
       documentStatus: 'uploaded',
     }, course.code || '');
   } catch (error) {
-    console.error(JSON.stringify({
-      event: 'course_material_upload_failed',
-      stage,
-      error_code: /^[A-Za-z0-9._/-]{1,80}$/.test(String(error?.code || ''))
-        ? String(error.code)
-        : 'unknown',
-      http_status: Number.isInteger(error?.statusCode ?? error?.status)
-        ? error.statusCode ?? error.status
-        : null,
-    }));
     const { error: documentCleanupError } = await getAdminSupabaseClient()
       .from('documents').delete().eq('id', documentId);
     if (documentCleanupError) {
@@ -754,6 +728,34 @@ async function getAttendanceSession(user, sessionId) {
   await requireAcademicCourseAccess(user, data.course_id);
   return data;
 }
+async function getAttendanceProfileRows(buildQuery) {
+  let result = await buildQuery('id,email,full_name,roll_number');
+  if (result.error && isSupabaseSchemaUnavailable(result.error)) {
+    result = await buildQuery('id,email');
+  }
+  if (result.error) throw result.error;
+  return result.data || [];
+}
+
+async function listProjectGuideOptions(user, courseIds) {
+  if (!user.institutionId || !courseIds.length) return [];
+  const client = getAdminSupabaseClient();
+  const { data: courses, error } = await client.from('courses')
+    .select('id,title,instructor_id').eq('institution_id', user.institutionId)
+    .in('id', courseIds).eq('status', 'active');
+  if (error) throw error;
+  const facultyIds = [...new Set(courses.map((course) => course.instructor_id).filter(Boolean))];
+  if (!facultyIds.length) return [];
+  const { data: faculty, error: facultyError } = await client.from('profiles')
+    .select('id,full_name,email').eq('institution_id', user.institutionId)
+    .eq('role', 'faculty').eq('is_active', true).eq('is_approved', true).in('id', facultyIds);
+  if (facultyError) throw facultyError;
+  const names = new Map(faculty.map((person) => [person.id, person.full_name || person.email]));
+  return courses.filter((course) => names.has(course.instructor_id)).map((course) => ({
+    courseId: course.id, courseTitle: course.title,
+    guideId: course.instructor_id, guideName: names.get(course.instructor_id),
+  })).sort((a, b) => a.courseTitle.localeCompare(b.courseTitle));
+}
 
 async function getProjectForUser(user, projectId) {
   const { data, error } = await supabaseApiClient()
@@ -898,11 +900,12 @@ function mapDocument(document, courseCode = '') {
     courseId: document.courseId,
     courseCode,
     title: document.title,
-    fileType: document.fileType,
+    fileType: document.fileType === 'docx' ? 'doc' : document.fileType,
     fileSize: `${(Number(document.fileSizeBytes || 0) / (1024 * 1024)).toFixed(1)} MB`,
     status,
     uploadedAt: asDate(document.createdAt)?.toISOString() || '',
     chunksCount: Number(document.metadata?.chunks_count || 0),
+    published: document.published === true,
     vectorStatus: status === 'READY'
       ? `Processed with ${document.metadata?.embedding_model || 'the configured embedding model'}.`
       : status === 'FAILED'
@@ -914,16 +917,18 @@ function mapDocument(document, courseCode = '') {
 }
 
 async function listStudentTasks(userId) {
-  const [sharedTasks, legacyTasks] = await Promise.all([
+  const [sharedTasks, legacyTasks, officialTasks] = await Promise.all([
     listRecords('tasks', { filters: userFilter(userId), limit: 500 }),
     listRecords('study_tasks', { filters: userFilter(userId), limit: 500 }),
+    listRecords('official_exam_review', { filters: userFilter(userId), limit: 500 }),
   ]);
   const tasks = [
     ...sharedTasks,
     ...legacyTasks.map((task) => ({ ...task, id: `legacy_${task.id}` })),
+    ...officialTasks.filter(task => task.metadata?.active === true)
+      .map(task => ({ ...task, id: `exam_${task.id}` })),
   ];
   const mapped = await Promise.all(tasks.map(async (task) => {
-    const legacy = task.id.startsWith('legacy_');
     const course = task.courseId ? await getRecord('courses', task.courseId) : null;
     const due = asDate(task.dueAt);
     return {
@@ -1126,7 +1131,7 @@ export async function handleApiRequest(req, res, next) {
   const { method, path } = req;
   const user = req.user;
   let match;
-  const studentOnly = /^\/(me\/(academic-profile|subjects|enrollments|marks|semester-results|progress|recommendations|tasks)|academic\/|learning-path|courses\/[^/]+\/learning-path|planner\/|chat\/|assessments(?:\/|$)|courses\/[^/]+\/assessments(?:\/|$)|lab\/)/;
+  const studentOnly = /^\/(me\/(academic-profile|subjects|enrollments|marks|official-exam-results|semester-results|progress|recommendations|tasks)|academic\/|learning-path|courses\/[^/]+\/learning-path|planner\/|chat\/|assessments(?:\/|$)|courses\/[^/]+\/assessments(?:\/|$)|lab\/)/;
   const assessmentRead = method === 'GET'
     && (/^\/assessments(?:\/[^/]+)?$/.test(path) || /^\/courses\/[^/]+\/assessments$/.test(path));
   const facultyOnly = /^\/faculty\//;
@@ -1134,24 +1139,75 @@ export async function handleApiRequest(req, res, next) {
   const assessmentGenerate = method === 'POST' && /^\/courses\/[^/]+\/assessments\/generate$/.test(path);
   try {
     if (studentOnly.test(path) && !assessmentRead && !assessmentCreate && !assessmentGenerate
-      && !(user.role === 'instructor' && /^\/chat\//.test(path))
       && user.role !== 'student') {
       throw fail(403, 'You do not have permission to access this resource.');
+    }
+    if (method === 'GET' && path === '/attendance/policy') {
+      const courseId = req.query.courseId
+        ? requireUuid(req.query.courseId, 'Course ID')
+        : null;
+      const institutionId = await getAttendanceInstitutionId(user, courseId);
+      const { data, error } = await getAdminSupabaseClient()
+        .from('attendance_policies')
+        .select('institution_id,minimum_percentage,updated_at')
+        .eq('institution_id', institutionId)
+        .maybeSingle();
+      if (error) throw error;
+      return res.json({
+        institutionId,
+        minimumPercentage: data ? Number(data.minimum_percentage) : null,
+        updatedAt: data?.updated_at || null,
+      });
+    }
+    if (method === 'PUT' && path === '/attendance/policy') {
+      if (user.role !== 'admin') throw fail(403, 'Only institution administrators can configure attendance requirements.');
+      const institutionId = await getAttendanceInstitutionId(user);
+      const minimumPercentage = Number(req.body?.minimumPercentage);
+      if (!Number.isFinite(minimumPercentage) || minimumPercentage <= 0 || minimumPercentage > 100
+        || Math.round(minimumPercentage * 100) !== minimumPercentage * 100) {
+        throw fail(400, 'Minimum attendance must be between 0.01 and 100 percent, with at most two decimal places.');
+      }
+      const { data, error } = await getAdminSupabaseClient()
+        .from('attendance_policies')
+        .upsert({
+          institution_id: institutionId,
+          minimum_percentage: minimumPercentage,
+          updated_by: user.id,
+          updated_at: new Date().toISOString(),
+        }, { onConflict: 'institution_id' })
+        .select('institution_id,minimum_percentage,updated_at')
+        .single();
+      if (error) throw error;
+      await writeAuditLog({
+        institutionId,
+        actorId: user.id,
+        action: 'attendance_policy_updated',
+        entityType: 'attendance_policy',
+        details: { minimumPercentage },
+      });
+      return res.json({
+        institutionId: data.institution_id,
+        minimumPercentage: Number(data.minimum_percentage),
+        updatedAt: data.updated_at,
+      });
     }
     if (method === 'GET' && path === '/attendance') {
       const client = supabaseApiClient();
       if (user.role === 'student') {
-        const records = await fetchAttendanceRows(() => client.from('attendance_records')
-          .select('id,status,marked_at,attendance_sessions!inner(id,course_id,session_date,title)')
-          .eq('student_id', user.id).order('marked_at', { ascending: false }).order('id'));
-        return res.json(records);
+        const { data, error } = await client.from('attendance_records')
+          .select('id,status,marked_at,attendance_sessions!inner(id,course_id,session_date,title,attendance_session_topics(course_unit_id,course_units(unit_number,title,description)))')
+          .eq('student_id', user.id).order('marked_at', { ascending: false }).limit(500);
+        if (error) throw error;
+        return res.json(data || []);
       }
       if (user.role !== 'instructor') throw fail(403, 'Administrators can view attendance through class reports only.');
-      const sessions = await fetchAttendanceRows(() => client.from('attendance_sessions')
+      const courseQuery = client.from('attendance_sessions')
         .select('id,course_id,faculty_id,session_date,title,created_at')
         .eq('faculty_id', user.id)
-        .order('session_date', { ascending: false }).order('id'));
-      return res.json(sessions);
+        .order('session_date', { ascending: false });
+      const { data, error } = await courseQuery.limit(200);
+      if (error) throw error;
+      return res.json(data || []);
     }
     if (method === 'GET' && path === '/attendance/branches') {
       if (user.role !== 'admin') throw fail(403, 'Only institution administrators can view attendance branches.');
@@ -1174,64 +1230,54 @@ export async function handleApiRequest(req, res, next) {
       })));
     }
     if (method === 'GET' && path === '/attendance/report') {
-      if (user.role !== 'admin') throw fail(403, 'Only institution administrators can view attendance reports.');
-      if (!user.institutionId) throw fail(403, 'Assign this administrator to an institution first.');
+      if (!['admin', 'instructor'].includes(user.role)) {
+        throw fail(403, 'Only assigned faculty and institution administrators can view attendance reports.');
+      }
+      let coursesForInstitution;
+      if (user.role === 'admin') {
+        if (!user.institutionId) throw fail(403, 'Assign this administrator to an institution first.');
+        const { data, error } = await getAdminSupabaseClient()
+          .from('courses').select('id,branch_id').eq('institution_id', user.institutionId);
+        if (error) throw error;
+        coursesForInstitution = data || [];
+      } else {
+        const courseId = requireUuid(req.query.courseId, 'Course ID');
+        await requireAcademicCourseAccess(user, courseId);
+        coursesForInstitution = [{ id: courseId, branch_id: null }];
+      }
       const branchId = req.query.branchId ? requireUuid(req.query.branchId, 'Branch ID') : null;
-      const semesterId = req.query.semesterId ? requireUuid(req.query.semesterId, 'Semester ID') : null;
-      const courseIdFilter = req.query.courseId ? requireUuid(req.query.courseId, 'Course ID') : null;
-      if ((req.query.from && !validAttendanceDate(String(req.query.from)))
-        || (req.query.to && !validAttendanceDate(String(req.query.to)))) {
-        throw fail(400, 'Attendance report dates must be valid calendar dates.');
-      }
-      if (req.query.from && req.query.to && String(req.query.from) > String(req.query.to)) {
-        throw fail(400, 'The report start date must not be after its end date.');
-      }
-      const coursesForInstitution = await fetchAttendanceRows(() => supabaseApiClient()
-        .from('courses').select('id,branch_id,semester_id').eq('institution_id', user.institutionId).order('id'));
       const courseIds = coursesForInstitution
         .filter((course) => !branchId || course.branch_id === branchId)
-        .filter((course) => !semesterId || course.semester_id === semesterId)
-        .filter((course) => !courseIdFilter || course.id === courseIdFilter)
+        .filter((course) => !req.query.courseId || course.id === req.query.courseId)
         .map((course) => course.id);
       if (!courseIds.length) return res.json([]);
-      const sessions = [];
-      for (let index = 0; index < courseIds.length; index += 100) {
-        const courseChunk = courseIds.slice(index, index + 100);
-        const currentSessions = await fetchAttendanceRows(() => {
-          let query = supabaseApiClient().from('attendance_sessions')
-            .select('id,course_id,session_date').in('course_id', courseChunk).order('id');
-          if (req.query.from) query = query.gte('session_date', String(req.query.from));
-          if (req.query.to) query = query.lte('session_date', String(req.query.to));
-          return query;
-        });
-        sessions.push(...currentSessions);
-      }
-      const sessionIds = sessions.map((session) => session.id);
+      const sessionQuery = supabaseApiClient().from('attendance_sessions')
+        .select('id,course_id,session_date,title').in('course_id', courseIds);
+      if (req.query.from) sessionQuery.gte('session_date', String(req.query.from));
+      if (req.query.to) sessionQuery.lte('session_date', String(req.query.to));
+      const { data: sessions, error: sessionsError } = await sessionQuery.limit(2000);
+      if (sessionsError) throw sessionsError;
+      const sessionIds = (sessions || []).map((session) => session.id);
       if (!sessionIds.length) return res.json([]);
-      const records = [];
-      for (let index = 0; index < sessionIds.length; index += 100) {
-        const sessionChunk = sessionIds.slice(index, index + 100);
-        records.push(...await fetchAttendanceRows(() => supabaseApiClient()
-          .from('attendance_records').select('student_id,status,session_id').in('session_id', sessionChunk).order('id')));
-      }
-      const courseBranchMap = new Map((coursesForInstitution || []).map((course) => [course.id, {
-        branchId: course.branch_id,
-        semesterId: course.semester_id || null,
-      }]));
-      const sessionMap = new Map(sessions.map((session) => [session.id, session]));
+      const records = await getAttendanceProfileRows((profileFields) => supabaseApiClient()
+        .from('attendance_records')
+        .select(`student_id,status,session_id,profiles!inner(${profileFields})`)
+        .in('session_id', sessionIds));
+      const courseBranchMap = new Map((coursesForInstitution || []).map((course) => [course.id, course.branch_id]));
+      const sessionMap = new Map((sessions || []).map((session) => [session.id, session.course_id]));
       const report = new Map();
-      for (const record of records) {
-        const session = sessionMap.get(record.session_id);
-        const courseId = session?.course_id;
-        const courseContext = courseBranchMap.get(courseId);
-        if (!courseId || !courseContext?.branchId) continue;
-        const key = `${courseId}:${record.student_id}:${session.session_date}`;
+      for (const record of records || []) {
+        const courseId = sessionMap.get(record.session_id);
+        const currentBranchId = courseBranchMap.get(courseId);
+        if (!courseId) continue;
+        const key = `${courseId}:${record.student_id}`;
         const item = report.get(key) || {
           courseId,
-          branchId: courseContext.branchId,
-          semesterId: courseContext.semesterId,
-          date: session.session_date,
+          branchId: currentBranchId,
           studentId: record.student_id,
+          studentName: record.profiles?.full_name || '',
+          rollNumber: record.profiles?.roll_number || '',
+          email: record.profiles?.email || '',
           total: 0,
           present: 0,
           absent: 0,
@@ -1247,90 +1293,25 @@ export async function handleApiRequest(req, res, next) {
         percentage: item.total ? Math.round(((item.present + item.late + item.excused) / item.total) * 100) : 0,
       })));
     }
-    if (method === 'GET' && path === '/attendance/activity') {
-      if (user.role !== 'admin') throw fail(403, 'Only institution administrators can view attendance activity.');
-      if (!user.institutionId) throw fail(403, 'Assign this administrator to an institution first.');
-      const branchId = req.query.branchId ? requireUuid(req.query.branchId, 'Branch ID') : null;
-      const semesterId = req.query.semesterId ? requireUuid(req.query.semesterId, 'Semester ID') : null;
-      const courseIdFilter = req.query.courseId ? requireUuid(req.query.courseId, 'Course ID') : null;
-      if ((req.query.from && !validAttendanceDate(String(req.query.from)))
-        || (req.query.to && !validAttendanceDate(String(req.query.to)))) {
-        throw fail(400, 'Attendance activity dates must be valid calendar dates.');
-      }
-      if (req.query.from && req.query.to && String(req.query.from) > String(req.query.to)) {
-        throw fail(400, 'The activity start date must not be after its end date.');
-      }
-      const courses = await fetchAttendanceRows(() => supabaseApiClient()
-        .from('courses').select('id,branch_id,semester_id').eq('institution_id', user.institutionId).order('id'));
-      const courseMap = new Map(courses
-        .filter((course) => (!branchId || course.branch_id === branchId)
-          && (!semesterId || course.semester_id === semesterId)
-          && (!courseIdFilter || course.id === courseIdFilter))
-        .map((course) => [course.id, course]));
-      const courseIds = [...courseMap.keys()];
-      const sessions = [];
-      for (let index = 0; index < courseIds.length; index += 100) {
-        const courseChunk = courseIds.slice(index, index + 100);
-        sessions.push(...await fetchAttendanceRows(() => {
-          let query = supabaseApiClient().from('attendance_sessions')
-            .select('id,course_id,faculty_id,session_date,created_at').in('course_id', courseChunk).order('id');
-          if (req.query.from) query = query.gte('session_date', String(req.query.from));
-          if (req.query.to) query = query.lte('session_date', String(req.query.to));
-          return query;
-        }));
-      }
-      const activity = new Map();
-      for (const session of sessions) {
-        const course = courseMap.get(session.course_id);
-        if (!course) continue;
-        const key = `${session.course_id}:${session.faculty_id}`;
-        const entry = activity.get(key) || {
-          courseId: session.course_id,
-          branchId: course.branch_id,
-          semesterId: course.semester_id || null,
-          facultyId: session.faculty_id,
-          sessions: 0,
-          latestSessionDate: session.session_date,
-          latestCreatedAt: session.created_at,
-        };
-        entry.sessions += 1;
-        if (String(session.created_at) > String(entry.latestCreatedAt)) {
-          entry.latestSessionDate = session.session_date;
-          entry.latestCreatedAt = session.created_at;
-        }
-        activity.set(key, entry);
-      }
-      return res.json([...activity.values()]);
-    }
     if (method === 'GET' && path === '/attendance/summary') {
-      if (user.role !== 'student') throw fail(403, 'Attendance summaries are available to students only.');
+      if (!['student', 'instructor'].includes(user.role)) {
+        throw fail(403, 'Administrators must use branch-scoped attendance reports.');
+      }
       const client = supabaseApiClient();
-      const courseId = req.query.courseId ? requireUuid(req.query.courseId, 'Course ID') : null;
-      if ((req.query.from && !validAttendanceDate(String(req.query.from)))
-        || (req.query.to && !validAttendanceDate(String(req.query.to)))) {
-        throw fail(400, 'Attendance summary dates must be valid calendar dates.');
-      }
-      if (req.query.from && req.query.to && String(req.query.from) > String(req.query.to)) {
-        throw fail(400, 'The summary start date must not be after its end date.');
-      }
-      const sessions = await fetchAttendanceRows(() => {
-        let query = client.from('attendance_sessions').select('id,course_id,session_date').order('id');
-        if (courseId) query = query.eq('course_id', courseId);
-        if (req.query.from) query = query.gte('session_date', String(req.query.from));
-        if (req.query.to) query = query.lte('session_date', String(req.query.to));
-        return query;
-      });
-      const sessionIds = sessions.map((session) => session.id);
+      const sessionQuery = client.from('attendance_sessions').select('id,course_id,session_date');
+      if (req.query.courseId) sessionQuery.eq('course_id', requireUuid(req.query.courseId, 'Course ID'));
+      if (req.query.from) sessionQuery.gte('session_date', String(req.query.from));
+      if (req.query.to) sessionQuery.lte('session_date', String(req.query.to));
+      const { data: sessions, error: sessionError } = await sessionQuery.limit(1000);
+      if (sessionError) throw sessionError;
+      const sessionIds = (sessions || []).map((session) => session.id);
       if (!sessionIds.length) return res.json([]);
-      const data = [];
-      for (let index = 0; index < sessionIds.length; index += 100) {
-        const sessionChunk = sessionIds.slice(index, index + 100);
-        data.push(...await fetchAttendanceRows(() => client.from('attendance_records')
-          .select('student_id,status,session_id').in('session_id', sessionChunk).order('id')));
-      }
-      const sessionById = new Map(sessions.map((session) => [session.id, session]));
+      const { data, error } = await client.from('attendance_records')
+        .select('student_id,status,session_id').in('session_id', sessionIds);
+      if (error) throw error;
+      const sessionById = new Map((sessions || []).map((session) => [session.id, session]));
       const summary = new Map();
-      for (const record of data) {
+      for (const record of data || []) {
         const session = sessionById.get(record.session_id);
         const courseId = session?.course_id;
         if (!courseId) continue;
@@ -1339,62 +1320,56 @@ export async function handleApiRequest(req, res, next) {
         item[record.status] = (item[record.status] || 0) + 1;
         summary.set(courseId, item);
       }
+      const institutionId = await getAttendanceInstitutionId(user);
+      const { data: policy, error: policyError } = await getAdminSupabaseClient()
+        .from('attendance_policies').select('minimum_percentage')
+        .eq('institution_id', institutionId).maybeSingle();
+      if (policyError) throw policyError;
+      const minimumPercentage = policy ? Number(policy.minimum_percentage) : null;
       return res.json([...summary.values()].map((item) => ({
         ...item,
         percentage: item.total ? Math.round(((item.present + item.late + item.excused) / item.total) * 100) : 0,
+        minimumPercentage,
+        classesToReachMinimum: user.role === 'student' && minimumPercentage != null
+          ? calculateRequiredAttendanceClasses(item.present + item.late + item.excused, item.total, minimumPercentage)
+          : null,
       })));
     }
     match = path.match(/^\/attendance\/courses\/([^/]+)\/roster$/);
     if (method === 'GET' && match) {
       if (user.role !== 'instructor') throw fail(403, 'Only faculty can view an attendance roster.');
       const courseId = requireUuid(decodeURIComponent(match[1]), 'Course ID');
-      return res.json(await loadAttendanceRoster(user, courseId));
-    }
-    match = path.match(/^\/attendance\/courses\/([^/]+)\/template$/);
-    if (method === 'GET' && match) {
-      if (user.role !== 'instructor') throw fail(403, 'Only faculty can download attendance templates.');
-      const courseId = requireUuid(decodeURIComponent(match[1]), 'Course ID');
-      const format = req.query.format === 'csv' ? 'csv' : 'xlsx';
-      const roster = await loadAttendanceRoster(user, courseId);
-      const buffer = await attendanceTemplate(roster, format);
-      res.set('Content-Type', format === 'csv'
-        ? 'text/csv; charset=utf-8'
-        : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-      res.set('Content-Disposition', `attachment; filename="attendance-template.${format}"`);
-      return res.send(buffer);
-    }
-    if (method === 'POST' && path === '/attendance/upload/preview') {
-      if (user.role !== 'instructor') throw fail(403, 'Only faculty can preview attendance uploads.');
-      const courseId = requireUuid(req.body?.courseId, 'Course ID');
-      if (!req.file || !Buffer.isBuffer(req.file.buffer)) throw fail(400, 'Select a CSV or XLSX attendance file.');
-      const roster = await loadAttendanceRoster(user, courseId);
-      const preview = await parseAttendanceUpload(req.file, roster);
-      return res.json(preview);
+      await requireAcademicCourseAccess(user, courseId);
+      const data = await getAttendanceProfileRows((profileFields) => supabaseApiClient()
+        .from('enrollments')
+        .select(`student_id,profiles!inner(${profileFields})`)
+        .eq('course_id', courseId).in('status', ['active', 'enrolled']));
+      return res.json(data);
     }
     if (method === 'POST' && path === '/attendance/sessions') {
       if (user.role !== 'instructor') throw fail(403, 'Only faculty can create attendance sessions.');
       const courseId = requireUuid(req.body?.courseId, 'Course ID');
       await requireAcademicCourseAccess(user, courseId);
+      if (req.body?.facultyId && req.body.facultyId !== user.id) throw fail(403, 'Faculty may only create their own sessions.');
       const sessionDate = typeof req.body?.sessionDate === 'string' ? req.body.sessionDate : '';
-      if (!validAttendanceDate(sessionDate)) throw fail(400, 'A valid session date is required.');
-      const title = requireText(req.body?.title || 'Lecture', 'Session title', 200);
-      const records = req.body?.records;
-      if (!Array.isArray(records) || records.length === 0 || records.length > 500) {
-        throw fail(400, 'Attendance records are required to create a session.');
+      const parsedSessionDate = /^\d{4}-\d{2}-\d{2}$/.test(sessionDate)
+        ? new Date(`${sessionDate}T00:00:00.000Z`)
+        : null;
+      if (!parsedSessionDate || !Number.isFinite(parsedSessionDate.getTime())
+        || parsedSessionDate.toISOString().slice(0, 10) !== sessionDate) {
+        throw fail(400, 'A valid session date is required.');
       }
-      const rpcRecords = validateAttendanceRecords(records);
+      const records = normalizeAttendanceRecords(req.body?.records);
       const { data, error } = await supabaseApiClient().rpc('save_attendance_session', {
         target_course_id: courseId,
         target_session_date: sessionDate,
-        target_title: title,
-        target_records: rpcRecords,
+        target_title: requireText(req.body?.title || 'Lecture', 'Session title', 200),
+        target_records: records,
         target_session_id: null,
-        target_correction_reason: null,
+        correction_reason: null,
       });
-      if (error?.code === '23505') {
-        throw fail(409, 'An attendance session already exists for this course, date, and period. Open it from session history to review or correct it.');
-      }
-      if (error) throw error;
+      if (error) throwAttendanceRpcError(error);
+      await refreshAttendanceShortages(supabaseApiClient(), courseId);
       return res.status(201).json(data);
     }
     match = path.match(/^\/attendance\/sessions\/([^/]+)$/);
@@ -1402,33 +1377,76 @@ export async function handleApiRequest(req, res, next) {
       if (user.role !== 'instructor') throw fail(403, 'Administrators can view attendance through class reports only.');
       const session = await getAttendanceSession(user, requireUuid(decodeURIComponent(match[1]), 'Session ID'));
       if (session.faculty_id !== user.id) throw fail(403, 'Only the assigned faculty member can view this session.');
-      const records = await loadAttendanceSessionRecords(session.id);
-      const { data: corrections, error: correctionsError } = await supabaseApiClient()
-        .from('attendance_corrections')
-        .select('id,student_id,previous_status,new_status,reason,changed_by,created_at')
-        .eq('session_id', session.id).order('created_at', { ascending: false });
-      if (correctionsError) throw correctionsError;
-      return res.json({ session, records, corrections: corrections || [] });
+      const client = supabaseApiClient();
+      const [records, { data: topics, error: topicsError }] = await Promise.all([
+        getAttendanceProfileRows((profileFields) => client.from('attendance_records')
+          .select(`id,student_id,status,marked_by,marked_at,profiles!inner(${profileFields})`)
+          .eq('session_id', session.id)),
+        client.from('attendance_session_topics').select('course_unit_id').eq('session_id', session.id),
+      ]);
+      if (topicsError) throw topicsError;
+      return res.json({ session, records, topics: topics || [] });
     }
     if (method === 'PUT' && match) {
       if (user.role !== 'instructor') throw fail(403, 'Only faculty can save attendance.');
       const session = await getAttendanceSession(user, requireUuid(decodeURIComponent(match[1]), 'Session ID'));
       if (session.faculty_id !== user.id) throw fail(403, 'Only the assigned faculty member can edit this session.');
-      if (!Array.isArray(req.body?.records) || req.body.records.length > 500) throw fail(400, 'Attendance records are required.');
-      const rpcRecords = validateAttendanceRecords(req.body.records);
+      const records = normalizeAttendanceRecords(req.body?.records);
       const { data, error } = await supabaseApiClient().rpc('save_attendance_session', {
         target_course_id: session.course_id,
         target_session_date: session.session_date,
         target_title: session.title,
-        target_records: rpcRecords,
+        target_records: records,
         target_session_id: session.id,
-        target_correction_reason: req.body?.correctionReason
-          ? requireText(req.body.correctionReason, 'Correction reason', 500)
-          : null,
+        correction_reason: optionalText(req.body?.correctionReason, 'Correction reason', 500) || null,
       });
-      if (error) throw error;
-      return res.json(data || []);
+      if (error) throwAttendanceRpcError(error);
+      await refreshAttendanceShortages(supabaseApiClient(), session.course_id);
+      return res.json(data);
     }
+    match = path.match(/^\/attendance\/sessions\/([^/]+)\/topics$/);
+    if (method === 'PUT' && match) {
+      if (user.role !== 'instructor') throw fail(403, 'Only faculty can verify session topics.');
+      const session = await getAttendanceSession(user, requireUuid(decodeURIComponent(match[1]), 'Session ID'));
+      if (session.faculty_id !== user.id) throw fail(403, 'Only the assigned faculty member can verify session topics.');
+      if (!Array.isArray(req.body?.courseUnitIds) || req.body.courseUnitIds.length > 50) {
+        throw fail(400, 'Select no more than 50 course units.');
+      }
+      const courseUnitIds = req.body.courseUnitIds.map((id) => requireUuid(id, 'Course unit ID'));
+      if (new Set(courseUnitIds).size !== courseUnitIds.length) throw fail(400, 'Duplicate course units are not allowed.');
+      const { data, error } = await supabaseApiClient().rpc('set_attendance_session_topics', {
+        target_session_id: session.id,
+        target_course_unit_ids: courseUnitIds,
+      });
+      if (error) throwAttendanceRpcError(error);
+      return res.json(data);
+    }
+    if (method === 'GET' && path === '/projects/guide-options') {
+      if (req.query.projectId) {
+        const project = await getProjectForUser(user, requireUuid(req.query.projectId, 'Project ID'));
+        if (user.role !== 'admin' && project.created_by !== user.id) throw fail(403, 'Guide assignment is restricted to the project owner or institution administrator.');
+        return res.json(await listProjectGuideOptions(user, project.course_id ? [project.course_id] : []));
+      }
+      if (user.role !== 'student') throw fail(403, 'Only students can select a guide for a new project.');
+      const { data, error } = await supabaseApiClient().from('enrollments')
+        .select('course_id').eq('student_id', user.id).in('status', ['active', 'enrolled']);
+      if (error) throw error;
+      return res.json(await listProjectGuideOptions(user, data.map((row) => row.course_id)));
+    }
+
+    const guideMatch = path.match(/^\/projects\/([^/]+)\/guide$/);
+    if (method === 'PATCH' && guideMatch) {
+      const project = await getProjectForUser(user, requireUuid(guideMatch[1], 'Project ID'));
+      if (user.role !== 'admin' && project.created_by !== user.id) throw fail(403, 'Guide assignment is restricted to the project owner or institution administrator.');
+      const guideId = requireUuid(req.body?.guideId, 'Guide ID');
+      const { error } = await supabaseApiClient().rpc('assign_project_guide', {
+        target_project: project.id, target_guide: guideId,
+      });
+      if (error?.code === '42501') throw fail(403, 'The selected guide is not eligible for this project.');
+      if (error) throw error;
+      return res.json({ guideId });
+    }
+
     if (method === 'GET' && path === '/projects') {
       const { data, error } = await supabaseApiClient()
         .from('projects').select('id,institution_id,course_id,category_id,title,abstract,description,status,guide_id,created_by,created_at,updated_at,project_members(student_id)')
@@ -1531,9 +1549,16 @@ export async function handleApiRequest(req, res, next) {
       if (user.role !== 'student') throw fail(403, 'Only students can register projects.');
       if (!user.institutionId) throw fail(403, 'Assign your account to an institution first.');
       const title = requireText(req.body?.title, 'Project title', 200);
+      const courseId = req.body?.courseId ? requireUuid(req.body.courseId, 'Course ID') : null;
+      const guideId = req.body?.guideId ? requireUuid(req.body.guideId, 'Guide ID') : null;
+      if (courseId) await requireCourseAccess(user, courseId);
+      if (guideId && !(await listProjectGuideOptions(user, courseId ? [courseId] : [])).some((option) => option.guideId === guideId)) {
+        throw fail(403, 'The selected guide is not eligible for this course.');
+      }
       const { data, error } = await supabaseApiClient().from('projects').insert({
         institution_id: user.institutionId,
-        course_id: req.body?.courseId ? requireUuid(req.body.courseId, 'Course ID') : null,
+        course_id: courseId,
+        guide_id: guideId,
         title,
         abstract: typeof req.body?.abstract === 'string' ? req.body.abstract.trim().slice(0, 10000) : '',
         description: typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 30000) : '',
@@ -1556,7 +1581,13 @@ export async function handleApiRequest(req, res, next) {
       if (milestoneError) throw milestoneError;
       if (updateError) throw updateError;
       if (feedbackError) throw feedbackError;
-      return res.json({ ...project, milestones: milestones || [], updates: updates || [], feedback: feedback || [] });
+      const { data: guide, error: guideError } = project.guide_id
+        ? await getAdminSupabaseClient().from('profiles').select('full_name,email')
+          .eq('id', project.guide_id).eq('institution_id', project.institution_id).maybeSingle()
+        : { data: null, error: null };
+      if (guideError) throw guideError;
+      return res.json({ ...project, guide_name: guide?.full_name || guide?.email || null,
+        milestones: milestones || [], updates: updates || [], feedback: feedback || [] });
     }
     match = path.match(/^\/projects\/([^/]+)\/milestones$/);
     if (match && method === 'POST') {
@@ -1700,6 +1731,269 @@ export async function handleApiRequest(req, res, next) {
       && user.role !== 'instructor') {
       throw fail(403, 'You do not have permission to access this resource.');
     }
+    match = path.match(/^\/faculty\/official-examinations\/([^/]+)\/question-paper$/);
+    if (match && method === 'POST') {
+      const examinationId = requireUuid(match[1], 'Examination ID');
+      return res.status(201).json(await uploadOfficialQuestionPaper(user, examinationId, req.file));
+    }
+
+    match = path.match(/^\/faculty\/courses\/([^/]+)\/official-examinations$/);
+    if (match && (method === 'GET' || method === 'POST')) {
+      const courseId = requireUuid(match[1], 'Course ID');
+      await requireCourseAccess(user, courseId);
+      const client = getAdminSupabaseClient();
+      if (method === 'GET') {
+        const { data, error } = await client.from('official_examinations')
+          .select('id,course_id,title,examination_type,maximum_marks,question_paper_id,status,published_at,created_at')
+          .eq('course_id', courseId).order('created_at', { ascending: false }).limit(100);
+        if (error) throw error;
+        return res.json((data || []).map(officialExamPublicRecord));
+      }
+
+      const title = requireText(req.body?.title, 'Examination title', 200);
+      const examinationType = requireText(req.body?.examinationType, 'Examination type', 80);
+      const maximumMarks = Number(req.body?.maximumMarks);
+      if (!Number.isFinite(maximumMarks) || maximumMarks <= 0
+        || maximumMarks > 999999.99
+        || Math.abs(Math.round(maximumMarks * 100) - maximumMarks * 100) > 1e-7) {
+        throw fail(400, 'Maximum marks must be a positive number with at most two decimal places.');
+      }
+      const requestKey = requireUuid(req.body?.requestKey, 'Request key');
+      const questionPaperId = req.body?.questionPaperId
+        ? requireUuid(req.body.questionPaperId, 'Question paper ID')
+        : null;
+      if (questionPaperId) {
+        const { data: paper, error: paperError } = await client.from('examination_papers')
+          .select('id,course_id,owner_id').eq('id', questionPaperId).maybeSingle();
+        if (paperError) throw paperError;
+        if (!paper || paper.course_id !== courseId || paper.owner_id !== user.id) {
+          throw fail(404, 'Question paper not found for this course.');
+        }
+      }
+      const { data, error } = await client.from('official_examinations').insert({
+        course_id: courseId,
+        created_by: user.id,
+        title,
+        examination_type: examinationType,
+        maximum_marks: maximumMarks,
+        question_paper_id: questionPaperId,
+        request_key: requestKey,
+      }).select('*').single();
+      if (error?.code === '23505') {
+        const { data: existing, error: existingError } = await client.from('official_examinations')
+          .select('*').eq('created_by', user.id).eq('request_key', requestKey).maybeSingle();
+        if (existingError) throw existingError;
+        if (existing && existing.course_id === courseId && existing.title === title
+          && existing.examination_type === examinationType
+          && Number(existing.maximum_marks) === maximumMarks
+          && existing.question_paper_id === questionPaperId) {
+          return res.json({ ...officialExamPublicRecord(existing), duplicate: true });
+        }
+        throw fail(409, 'The request key was already used for another examination.');
+      }
+      if (error) throw error;
+      return res.status(201).json(officialExamPublicRecord(data));
+    }
+
+    match = path.match(/^\/faculty\/official-examinations\/([^/]+)$/);
+    if (match && method === 'GET') {
+      const examinationId = requireUuid(match[1], 'Examination ID');
+      const examination = await getAuthorizedOfficialExam(user, examinationId);
+      const client = getAdminSupabaseClient();
+      const [{ data: questions, error: questionsError }, { data: marks, error: marksError },
+        { data: auditHistory, error: auditError }] = await Promise.all([
+        client.from('official_exam_questions').select('*')
+          .eq('examination_id', examinationId).order('question_number'),
+        client.from('official_exam_marks').select('*').eq('examination_id', examinationId).limit(100),
+        client.from('official_exam_mark_audit').select('*')
+          .eq('examination_id', examinationId).order('changed_at', { ascending: false }).limit(500),
+      ]);
+      if (questionsError) throw questionsError;
+      if (marksError) throw marksError;
+      if (auditError) throw auditError;
+      const studentIds = [...new Set((marks || []).map((row) => row.student_id))];
+      const { data: profiles, error: profilesError } = studentIds.length
+        ? await client.from('profiles').select('id,roll_number,full_name').in('id', studentIds)
+        : { data: [], error: null };
+      if (profilesError) throw profilesError;
+      const profileById = new Map((profiles || []).map((profile) => [profile.id, profile]));
+      return res.json({
+        examination: officialExamPublicRecord(examination),
+        questions: (questions || []).map((question) => ({
+          id: question.id,
+          question_number: question.question_number,
+          question_text: question.question_text,
+          maximum_marks: Number(question.maximum_marks),
+          course_unit_id: question.course_unit_id,
+          course_outcome_id: question.course_outcome_id,
+          topic_id: question.topic_id || null,
+          topic_title: question.topic_title || null,
+          mapping_confirmed: question.mapping_confirmed,
+        })),
+        marks: (marks || []).map((row) => {
+          const profile = profileById.get(row.student_id);
+          return {
+            studentId: row.student_id,
+            rollNumber: profile?.roll_number || '',
+            studentName: profile?.full_name || '',
+            marks: Number(row.marks),
+            questionMarks: (row.question_marks || []).map((entry) => ({
+              questionId: entry.question_id,
+              marks: Number(entry.marks),
+            })),
+            updatedAt: row.updated_at,
+          };
+        }),
+        auditHistory: auditHistory || [],
+      });
+    }
+
+    match = path.match(/^\/faculty\/official-examinations\/([^/]+)\/questions$/);
+    if (match && method === 'PUT') {
+      const examinationId = requireUuid(match[1], 'Examination ID');
+      const examination = await getAuthorizedOfficialExam(user, examinationId);
+      const questions = normalizeOfficialExamQuestions(req.body?.questions, Number(examination.maximum_marks));
+      for (const question of questions) {
+        if (question.courseUnitId) question.courseUnitId = requireUuid(question.courseUnitId, 'Course unit ID');
+        if (question.courseOutcomeId) question.courseOutcomeId = requireUuid(question.courseOutcomeId, 'Course outcome ID');
+      }
+      const client = getAdminSupabaseClient();
+      const unitIds = [...new Set(questions.map((question) => question.courseUnitId).filter(Boolean))];
+      const outcomeIds = [...new Set(questions.map((question) => question.courseOutcomeId).filter(Boolean))];
+      const [{ data: units, error: unitsError }, { data: outcomes, error: outcomesError },
+        { data: course, error: courseError }] = await Promise.all([
+        unitIds.length
+          ? client.from('course_units').select('id').eq('course_id', examination.course_id).in('id', unitIds)
+          : Promise.resolve({ data: [], error: null }),
+        outcomeIds.length
+          ? client.from('course_outcomes').select('id').eq('course_id', examination.course_id).in('id', outcomeIds)
+          : Promise.resolve({ data: [], error: null }),
+        client.from('courses').select('topics').eq('id', examination.course_id).maybeSingle(),
+      ]);
+      if (unitsError) throw unitsError;
+      if (outcomesError) throw outcomesError;
+      if (courseError) throw courseError;
+      if ((units || []).length !== unitIds.length || (outcomes || []).length !== outcomeIds.length) {
+        throw fail(400, 'Question mappings must use units and outcomes from this course.');
+      }
+      const topics = Array.isArray(course?.topics) ? course.topics : [];
+      const authorizedTopics = new Map(topics.filter((topic) => topic && typeof topic === 'object')
+        .map((topic) => [topic.id, topic.title || topic.name]));
+      const topicById = new Map(topics.filter((topic) => topic && typeof topic === 'object')
+        .map((topic) => [topic.id, topic]));
+      if (questions.some((question) => {
+        if (!question.topicId) return false;
+        const topic = topicById.get(question.topicId);
+        const topicUnitId = topic?.unitId || topic?.unit_id;
+        return authorizedTopics.get(question.topicId) !== question.topicTitle
+          || (topicUnitId && question.courseUnitId && topicUnitId !== question.courseUnitId);
+      })) {
+        throw fail(400, 'Question topic mappings must use an exact topic from this course.');
+      }
+      const { data, error } = await client.rpc('save_official_exam_questions', {
+        target_examination_id: examinationId,
+        target_actor_id: user.id,
+        target_questions: questions.map((question) => ({
+          question_number: question.questionNumber,
+          question_text: question.questionText,
+          maximum_marks: question.maximumMarks,
+          course_unit_id: question.courseUnitId,
+          course_outcome_id: question.courseOutcomeId,
+          topic_id: question.topicId,
+          topic_title: question.topicTitle,
+          mapping_confirmed: question.mappingConfirmed,
+        })),
+      });
+      if (error) throwOfficialMarksRpcError(error);
+      return res.json(data);
+    }
+
+    match = path.match(/^\/faculty\/official-examinations\/([^/]+)\/marks\/import$/);
+    if (match && method === 'POST') {
+      const examinationId = requireUuid(match[1], 'Examination ID');
+      const examination = await getAuthorizedOfficialExam(user, examinationId);
+      const client = getAdminSupabaseClient();
+      const { data: questionRows, error: questionError } = await client.from('official_exam_questions')
+        .select('id,question_number,maximum_marks,course_unit_id,mapping_confirmed')
+        .eq('examination_id', examinationId).order('question_number');
+      if (questionError) throw questionError;
+      const questions = (questionRows || []).map((question) => ({
+        id: question.id,
+        questionNumber: question.question_number,
+        maximumMarks: Number(question.maximum_marks),
+        courseUnitId: question.course_unit_id,
+        mappingConfirmed: question.mapping_confirmed,
+      }));
+      const parsedRows = normalizeOfficialMarksCsv(
+        req.body?.csv,
+        questions,
+        Number(examination.maximum_marks),
+      );
+      const { data: enrollments, error: enrollmentError } = await client.from('enrollments')
+        .select('student_id').eq('course_id', examination.course_id)
+        .in('status', ['active', 'enrolled']).limit(101);
+      if (enrollmentError) throw enrollmentError;
+      const roster = enrollments || [];
+      if (!roster.length || roster.length > 100 || parsedRows.length !== roster.length) {
+        throw fail(400, 'Upload one marks row for every active enrolled student.');
+      }
+      const studentIds = [...new Set(roster.map((row) => row.student_id))];
+      const { data: profiles, error: profileError } = await client.from('profiles')
+        .select('id,roll_number').in('id', studentIds);
+      if (profileError) throw profileError;
+      const rollToStudent = new Map();
+      for (const profile of profiles || []) {
+        const rollNumber = profile.roll_number?.trim().toUpperCase() || '';
+        if (!rollNumber || rollToStudent.has(rollNumber)) {
+          throw fail(409, 'Every enrolled student must have a unique institutional roll number before importing marks.');
+        }
+        rollToStudent.set(rollNumber, profile.id);
+      }
+      const targetMarks = parsedRows.map((row) => {
+        const studentId = rollToStudent.get(row.rollNumber);
+        if (!studentId) throw fail(400, `No enrolled student matches roll number ${row.rollNumber}.`);
+        return {
+          student_id: studentId,
+          marks: row.marks,
+          question_marks: row.questionMarks.map((entry) => ({
+            question_id: entry.questionId,
+            marks: entry.marks,
+          })),
+        };
+      });
+      if (targetMarks.some((row) => !studentIds.includes(row.student_id))) {
+        throw fail(400, 'Marks contain a student outside the enrolled course roster.');
+      }
+      if (req.body?.preview === true) {
+        return res.json({
+          rows: parsedRows.map(({ rollNumber, marks }) => ({ rollNumber, marks })),
+          studentCount: parsedRows.length,
+        });
+      }
+      const requestKey = requireUuid(req.body?.requestKey, 'Request key');
+      const correctionReason = optionalText(req.body?.correctionReason, 'Correction reason', 1000);
+      const { data, error } = await client.rpc('save_official_exam_marks', {
+        target_examination_id: examinationId,
+        target_actor_id: user.id,
+        target_request_key: requestKey,
+        target_correction_reason: correctionReason || null,
+        target_marks: targetMarks,
+      });
+      if (error) throwOfficialMarksRpcError(error);
+      return res.status(data?.duplicate ? 200 : 201).json(data);
+    }
+
+    match = path.match(/^\/faculty\/official-examinations\/([^/]+)\/publish$/);
+    if (match && method === 'POST') {
+      const examinationId = requireUuid(match[1], 'Examination ID');
+      await getAuthorizedOfficialExam(user, examinationId);
+      const { data, error } = await getAdminSupabaseClient().rpc('publish_official_exam', {
+        target_examination_id: examinationId,
+        target_actor_id: user.id,
+      });
+      if (error) throwOfficialMarksRpcError(error);
+      return res.json(data);
+    }
     if (method === 'GET' && path === '/me/academic-profile') {
       return res.json(await getStudentAcademicContext(user.id));
     }
@@ -1733,6 +2027,9 @@ export async function handleApiRequest(req, res, next) {
     }
     if (method === 'GET' && path === '/me/marks') {
       return res.json(await listVerifiedStudentMarks(user.id, normalizeAcademicFilters(req.query)));
+    }
+    if (method === 'GET' && path === '/me/official-exam-results') {
+      return res.json(await listOfficialStudentResults(user.id));
     }
     if (method === 'GET' && path === '/me/semester-results') {
       return res.json(await listVerifiedSemesterResults(user.id, normalizeAcademicFilters(req.query)));
@@ -1857,74 +2154,41 @@ export async function handleApiRequest(req, res, next) {
       }
       const body = req.body || {};
       const client = supabaseApiClient();
-      const payloads = {
-        outcomes: {
-          course_id: courseId,
-          code: requireText(body.code, 'Outcome code', 80),
-          description: requireText(body.description, 'Outcome description', 2000),
-          display_order: Number.isInteger(body.displayOrder) && body.displayOrder >= 0 ? body.displayOrder : 0,
-        },
-        units: {
-          course_id: courseId,
-          unit_number: Number.isInteger(body.unitNumber) && body.unitNumber > 0 ? body.unitNumber : null,
-          title: requireText(body.title, 'Unit title', 200),
-          description: typeof body.description === 'string' ? body.description.trim().slice(0, 2000) : '',
-          display_order: Number.isInteger(body.displayOrder) && body.displayOrder >= 0 ? body.displayOrder : 0,
-        },
-        schedules: {
-          course_id: courseId,
-          faculty_id: user.id,
-          title: requireText(body.title, 'Schedule title', 200),
-          starts_at: body.startsAt,
-          ends_at: body.endsAt,
-          location: typeof body.location === 'string' ? body.location.trim().slice(0, 300) : '',
-          meeting_url: typeof body.meetingUrl === 'string' ? body.meetingUrl.trim().slice(0, 1000) : null,
-        },
-        announcements: {
-          course_id: courseId,
-          author_id: user.id,
-          title: requireText(body.title, 'Announcement title', 200),
-          content: requireText(body.content, 'Announcement content', 10000),
-          status: body.status === 'published' ? 'published' : 'draft',
-          published_at: body.status === 'published' ? new Date().toISOString() : null,
-        },
-        assignments: {
-          course_id: courseId,
-          created_by: user.id,
-          title: requireText(body.title, 'Assignment title', 200),
-          description: typeof body.description === 'string' ? body.description.trim().slice(0, 10000) : '',
-          due_at: body.dueAt || null,
-          max_points: Number.isFinite(Number(body.maxPoints)) && Number(body.maxPoints) > 0 ? Number(body.maxPoints) : 100,
-          status: body.status === 'published' ? 'published' : 'draft',
-        },
+      const payload = buildCourseAcademicPayload(resource, courseId, user, body);
+      const tables = {
+        outcomes: 'course_outcomes',
+        units: 'course_units',
+        schedules: 'lecture_schedules',
+        announcements: 'announcements',
+        assignments: 'assignments',
       };
-      if (resource === 'units' && payloads.units.unit_number === null) throw fail(400, 'Unit number must be a positive integer.');
-      if (resource === 'schedules' && (!payloads.schedules.starts_at || !payloads.schedules.ends_at
-        || Number.isNaN(Date.parse(payloads.schedules.starts_at)) || Number.isNaN(Date.parse(payloads.schedules.ends_at))
-        || Date.parse(payloads.schedules.ends_at) <= Date.parse(payloads.schedules.starts_at))) {
+      if (resource === 'units' && payload.unit_number === null) throw fail(400, 'Unit number must be a positive integer.');
+      if (resource === 'schedules' && (!payload.starts_at || !payload.ends_at
+        || Number.isNaN(Date.parse(payload.starts_at)) || Number.isNaN(Date.parse(payload.ends_at))
+        || Date.parse(payload.ends_at) <= Date.parse(payload.starts_at))) {
         throw fail(400, 'Schedule start and end times must be valid and ordered.');
       }
-      const { data, error } = await client.from(`course_${resource === 'outcomes' ? 'outcomes' : resource === 'units' ? 'units' : resource === 'schedules' ? 'schedules' : resource}`)
-        .insert(payloads[resource]).select().single();
+      const { data, error } = await client.from(tables[resource])
+        .insert(payload).select().single();
       if (error) throw error;
-      if (resource === 'announcements' && payloads.announcements.status === 'published') {
+      if (resource === 'announcements' && payload.status === 'published') {
         await notifyCourseStudents({
           courseId,
           institutionId: user.institutionId,
           type: 'announcement',
-          title: payloads.announcements.title,
-          body: payloads.announcements.content,
+          title: payload.title,
+          body: payload.content,
           entityType: 'announcement',
           entityId: data.id,
         });
       }
-      if (resource === 'assignments' && payloads.assignments.status === 'published') {
+      if (resource === 'assignments' && payload.status === 'published') {
         await notifyCourseStudents({
           courseId,
           institutionId: user.institutionId,
           type: 'assignment',
-          title: payloads.assignments.title,
-          body: `A new assignment is available. Due: ${payloads.assignments.due_at || 'No deadline set.'}`,
+          title: payload.title,
+          body: `A new assignment is available. Due: ${payload.due_at || 'No deadline set.'}`,
           entityType: 'assignment',
           entityId: data.id,
         });
@@ -2235,16 +2499,19 @@ export async function handleApiRequest(req, res, next) {
     if (method === 'PATCH' && match) {
       const requestedId = decodeURIComponent(match[1]);
       const legacy = requestedId.startsWith('legacy_');
-      const taskId = legacy ? requestedId.slice('legacy_'.length) : requestedId;
-      const collection = legacy ? 'study_tasks' : 'tasks';
+      const official = requestedId.startsWith('exam_');
+      const taskId = legacy ? requestedId.slice('legacy_'.length) : official ? requestedId.slice('exam_'.length) : requestedId;
+      const collection = legacy ? 'study_tasks' : official ? 'official_exam_review' : 'tasks';
       const task = await getRecord(collection, taskId);
-      if (!task || task.ownerUid !== user.id) throw fail(404, 'Study task not found.');
+      if (!task || task.ownerUid !== user.id || (official && task.metadata?.active !== true)) {
+        throw fail(404, 'Study task not found.');
+      }
       const completed = !task.completed;
       const supabaseClient = getOptionalSupabaseRequestClient();
       if (!supabaseClient) throw fail(503, 'Supabase is not configured for this request.');
       const { error } = await supabaseClient.rpc('set_task_completion', {
         target_task_id: task.id,
-        source_collection: legacy ? 'study_tasks' : 'tasks',
+        source_collection: collection,
         next_completed: completed,
       });
       if (error) throw error;
@@ -2311,7 +2578,92 @@ export async function handleApiRequest(req, res, next) {
       return res.json(await listStudentPlannerSessions(user.id));
     }
     if (method === 'POST' && path === '/planner/optimize') {
-      throw fail(503, 'AI study planning provider is not configured.');
+      const focus = req.body?.examFocusCourseId;
+      const hours = req.body?.dailyTargetHours;
+      if (hours !== undefined && (typeof hours !== 'number' || !Number.isFinite(hours) || hours < 0.25 || hours > 12)) {
+        throw fail(400, 'Available study time must be between 15 minutes and 12 hours.');
+      }
+      if (focus) await requireCourseAccess(user, requireUuid(focus, 'Focus course'));
+      const client = supabaseApiClient();
+      const [enrollments, progress, submissions, mastery, profile] = await Promise.all([
+        listRecords('enrollments', { filters: [['studentUid', '==', user.id]], limit: 200 }),
+        listRecords('student_progress', { filters: [['studentUid', '==', user.id]], limit: 1000 }),
+        listRecords('assessment_submissions', { filters: [['studentUid', '==', user.id]], limit: 500 }),
+        client.rpc('read_legacy_agent_records', { kind: 'concept_mastery', max_rows: 500 }),
+        client.from('profiles').select('metadata').eq('id', user.id).single(),
+      ]);
+      if (mastery.error) throw mastery.error;
+      if (profile.error) throw profile.error;
+      const preferences = profile.data?.metadata?.learningPreferences;
+      const prefersTutor = Array.isArray(preferences) && preferences.some((item) =>
+        typeof item === 'string' && item.trim().toLowerCase() === 'tutor');
+      const courseIds = [...new Set(enrollments.filter((item) => ['active', 'enrolled', 'completed'].includes(item.status))
+        .map((item) => item.courseId).filter((id) => !focus || id === focus))];
+      if (!courseIds.length) return res.json([]);
+      const [courseRecords, deadlines] = await Promise.all([
+        Promise.all(courseIds.map((id) => getRecord('courses', id))),
+        client.from('assignments').select('course_id,due_at')
+          .in('course_id', courseIds).eq('status', 'published').gt('due_at', now().toISOString())
+          .order('due_at').limit(200),
+      ]);
+      if (deadlines.error) throw deadlines.error;
+      const courses = courseRecords.filter(Boolean);
+      const recommendations = [];
+      for (const course of courses) {
+        const records = progress.filter((item) => item.courseId === course.id);
+        const topics = Array.isArray(course.topics)
+          ? course.topics.filter((item) => item && typeof item === 'object' && !Array.isArray(item))
+          : [];
+        const nextDeadline = deadlines.data.find((item) => item.course_id === course.id)?.due_at;
+        const practiceRecords = (mastery.data || []).filter((item) => item.course_id === course.id)
+          .map(({ payload, legacy_id: id }) => {
+            const topic = topics.find((item) => item.id === payload?.conceptId);
+            return {
+              id, courseId: course.id, topicTitle: topic?.title || topic?.name || topic?.id,
+              masteryScore: payload?.masteryScore ?? NaN, totalAttempts: payload?.evidenceCount,
+            };
+          });
+        const allRecords = [...records, ...practiceRecords];
+        const { weakTopics } = buildProgressAnalytics(allRecords, new Map([[course.id, course.code]]));
+        const scores = submissions.filter((item) => item.courseId === course.id)
+          .map((item) => item.percentage).filter((score) => typeof score === 'number' && score >= 0 && score <= 100);
+        const average = scores.length ? Math.round(scores.reduce((sum, score) => sum + score, 0) / scores.length) : null;
+        for (const weak of weakTopics) {
+          const topic = topics.find((item) => (item.title || item.name || item.id) === weak.concept);
+          const rawPrerequisites = topic?.prerequisites;
+          const prerequisites = Array.isArray(rawPrerequisites) ? rawPrerequisites
+            : typeof rawPrerequisites === 'string' ? [rawPrerequisites] : [];
+          const prerequisite = prerequisites.map((id) => topics.find((item) => item.id === id))
+            .find((item) => item && allRecords.some((record) => record.topicTitle === (item.title || item.name || item.id)
+              && record.totalAttempts > 0 && !record.isCompleted && record.masteryScore < 70));
+          const target = prerequisite ? prerequisite.title || prerequisite.name || prerequisite.id : weak.concept;
+          const reason = prerequisite
+            ? `${target} is a recorded prerequisite for ${weak.concept} and needs practice.`
+            : `${Math.round(weak.performanceScore)}% mastery across ${weak.attempts} recorded attempts.`;
+          const evidence = [reason];
+          if (average !== null) evidence.push(`Course assessment average: ${average}%.`);
+          if (nextDeadline) evidence.push(`Upcoming course assignment due ${nextDeadline.slice(0, 10)}.`);
+          recommendations.push({
+            courseId: course.id, topic: target, estimatedMinutes: prerequisite ? 20 : 25,
+            action: prerequisite || prefersTutor ? 'tutor' : 'practice', score: weak.performanceScore,
+            deadline: nextDeadline || '',
+            reason: evidence.join(' '),
+          });
+        }
+      }
+      recommendations.sort((a, b) => a.score - b.score || (a.deadline || '9999').localeCompare(b.deadline || '9999') || a.courseId.localeCompare(b.courseId) || a.topic.localeCompare(b.topic));
+      let remaining = hours === undefined ? Infinity : Math.floor(hours * 60);
+      const seen = new Set();
+      const activities = [];
+      for (const { score, deadline, ...activity } of recommendations) {
+        const key = JSON.stringify([activity.courseId, activity.topic]);
+        if (seen.has(key) || remaining < 15 || activities.length >= 8) continue;
+        seen.add(key);
+        activity.estimatedMinutes = Math.min(activity.estimatedMinutes, remaining);
+        remaining -= activity.estimatedMinutes;
+        activities.push(activity);
+      }
+      return res.json(activities);
     }
 
     if (method === 'GET' && path === '/chat/sessions') {
@@ -2392,10 +2744,12 @@ export async function handleApiRequest(req, res, next) {
           timestamp: asDate(data.createdAt)?.toISOString() || '',
           agentSteps: Array.isArray(steps) ? steps.map((step, index) => ({
             layerNumber: index + 1,
-            layerName: step.name || 'Agent',
+            layerName: ['learning', 'assignment', 'exam', 'performance'].includes(step.agent_id)
+              ? 'Tutor Agent'
+              : step.agent_id === 'research_planning' ? 'Coordinator Agent' : step.name || 'Agent',
             description: step.description || '',
             durationMs: Number(step.duration_ms || 0),
-            status: 'completed',
+            status: step.status === 'failed' ? 'failed' : 'completed',
           })) : undefined,
         };
       }));
@@ -2540,6 +2894,16 @@ export async function handleApiRequest(req, res, next) {
       return res.json({ url: data.signedUrl, expiresInSeconds: 300 });
     }
 
+    match = path.match(/^\/course-documents\/([^/]+)\/publication$/);
+    if (match && method === 'PATCH') {
+      const documentId = requireUuid(match[1], 'Document ID');
+      if (typeof req.body?.published !== 'boolean') throw fail(400, 'A publication state is required.');
+      const { error } = await supabaseApiClient().rpc('set_course_material_publication', {
+        target_document: documentId, next_published: req.body.published,
+      });
+      if (error) throw error;
+      return res.json({ published: req.body.published });
+    }
     match = path.match(/^\/course-materials\/([^/]+)$/);
     if (match && method === 'PATCH') {
       const materialId = decodeURIComponent(match[1]);
@@ -2603,10 +2967,59 @@ export async function handleApiRequest(req, res, next) {
     }
 
     if (method === 'GET' && path === '/lab/problems') {
-      throw fail(503, 'Coding problem content is not configured on this server.');
+      const { data: problems, error } = await supabaseApiClient()
+        .from('coding_problems')
+        .select('id,slug,title,topic_tag,difficulty,description,constraints,examples,starter_code,solution_templates,hints,course_id,courses(code)')
+        .eq('status', 'published')
+        .order('difficulty')
+        .order('title');
+      if (error) throw error;
+      const response = [];
+      for (const problem of problems || []) {
+        const { data: testCases, error: testError } = await supabaseApiClient()
+          .from('coding_test_cases')
+          .select('id,input,expected,is_hidden')
+          .eq('problem_id', problem.id)
+          .order('created_at');
+        if (testError) throw testError;
+        response.push({
+          id: problem.id,
+          title: problem.title,
+          courseCode: problem.courses?.code || '',
+          topicTag: problem.topic_tag,
+          difficulty: problem.difficulty,
+          description: problem.description,
+          examples: Array.isArray(problem.examples) ? problem.examples : [],
+          constraints: Array.isArray(problem.constraints) ? problem.constraints : [],
+          starterCode: problem.starter_code || {},
+          solutionTemplates: problem.solution_templates || {},
+          testCases: (testCases || []).filter((test) => !test.is_hidden).map((test) => ({
+            id: test.id,
+            input: test.input,
+            expected: test.expected,
+          })),
+          hints: Array.isArray(problem.hints) ? problem.hints : [],
+        });
+      }
+      return res.json(response);
     }
     if (method === 'POST' && path === '/lab/execute') {
-      throw fail(503, 'A secure code execution provider is not configured.');
+      if (user.role !== 'student') throw fail(403, 'Only student accounts can submit coding solutions.');
+      const problemId = requireUuid(req.body?.problemId, 'Problem ID');
+      const language = typeof req.body?.language === 'string' ? req.body.language : '';
+      const code = typeof req.body?.code === 'string' ? req.body.code : '';
+      if (!['python','javascript','java','cpp','c'].includes(language)) throw fail(400, 'A supported language is required.');
+      if (!code.trim()) throw fail(400, 'Source code is required.');
+      if (code.length > 100000) throw fail(413, 'Source code must be no larger than 100 KB.');
+      const { data: problem, error: problemError } = await supabaseApiClient()
+        .from('coding_problems').select('id,status').eq('id', problemId).maybeSingle();
+      if (problemError) throw problemError;
+      if (!problem || problem.status !== 'published') throw fail(404, 'Coding problem not found.');
+      const { error: submitError } = await supabaseApiClient()
+        .from('coding_submissions')
+        .insert({ problem_id: problemId, student_id: user.id, language, source_code: code, status: 'unavailable', result: {} });
+      if (submitError) throw submitError;
+      throw fail(503, 'A secure code execution provider is not configured; the submission was recorded.');
     }
     return res.status(404).json({ detail: 'API endpoint not found.' });
   } catch (error) {

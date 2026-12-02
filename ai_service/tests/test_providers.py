@@ -128,3 +128,14 @@ async def test_groq_retries_transient_server_errors_a_bounded_number_of_times(mo
 
     assert result.text == "Recovered response."
     assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_groq_rejects_malformed_completion_shape():
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={
+        "choices": [{"message": None}],
+    }))
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = GroqProvider(settings(groq_api_key=SecretStr("test")), client)
+        with pytest.raises(ProviderError, match="invalid response"):
+            await provider.generate([{"role": "user", "content": "Question"}], 50)

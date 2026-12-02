@@ -20,3 +20,6 @@ dist
 **/*.csv
 **/private-rosters
 **/db-backups
+pilot-data/
+browser-artifacts/
+read.txt

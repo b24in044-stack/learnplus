@@ -25,6 +25,7 @@ const TABLES = {
   learning_path_nodes: 'learning_path_nodes',
   tasks: 'tasks',
   study_tasks: 'tasks',
+  official_exam_review: 'tasks',
   planner_sessions: 'planner_sessions',
   conversations: 'conversations',
   messages: 'messages',
@@ -230,7 +231,7 @@ function descriptorFor(collectionName) {
   }
   return {
     table,
-    taskCollection: collectionName === 'study_tasks' ? 'study_tasks' : collectionName === 'tasks' ? 'tasks' : null,
+    taskCollection: table === 'tasks' ? collectionName : null,
   };
 }
 

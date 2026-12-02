@@ -21,7 +21,7 @@ import {
   ExternalLink,
   ChevronRight
 } from 'lucide-react';
-import { Course, FacultyAssessmentDraft, StudyDocument } from '../../types';
+import { Course, CourseMaterialCategory, FacultyAssessmentDraft, StudyDocument } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { api } from '../../services/api';
 import { Card } from '../ui/Card';
@@ -35,13 +35,15 @@ interface InstructorWorkspaceProps {
 export const InstructorWorkspace: React.FC<InstructorWorkspaceProps> = ({ courses }) => {
   const { role, user } = useAuth();
   const [activeCourseId, setActiveCourseId] = useState(courses[0]?.id || '');
-  const [activeTab, setActiveTab] = useState<'roster' | 'assignments' | 'curriculum' | 'telemetry'>('roster');
-  const [assignmentMode, setAssignmentMode] = useState<'manual' | 'ai'>('manual');
+  const [activeTab, setActiveTab] = useState<'roster' | 'generator' | 'curriculum' | 'telemetry'>('roster');
   const [roster, setRoster] = useState<Awaited<ReturnType<typeof api.getFacultyCourseRoster>>>([]);
   const [isRosterLoading, setIsRosterLoading] = useState(false);
   const [rosterError, setRosterError] = useState<string | null>(null);
   const [documentsError, setDocumentsError] = useState<string | null>(null);
   const [facultyActionError, setFacultyActionError] = useState<string | null>(null);
+  const [agentStatus, setAgentStatus] = useState<Awaited<ReturnType<typeof api.getAgentStatus>> | null>(null);
+  const [agentStatusError, setAgentStatusError] = useState<string | null>(null);
+  const [isAgentStatusLoading, setIsAgentStatusLoading] = useState(false);
 
   // Generator state
   const [genTopic, setGenTopic] = useState('AVL Tree Invariants & Rotations');
@@ -55,14 +57,15 @@ export const InstructorWorkspace: React.FC<InstructorWorkspaceProps> = ({ course
 
   // Course documents
   const [documents, setDocuments] = useState<StudyDocument[]>([]);
+  const [materialTitle, setMaterialTitle] = useState('');
+  const [materialCategory, setMaterialCategory] = useState<CourseMaterialCategory>('syllabus');
+  const [materialFile, setMaterialFile] = useState<File | null>(null);
+  const [isUploadingMaterial, setIsUploadingMaterial] = useState(false);
   const [foundation, setFoundation] = useState<Awaited<ReturnType<typeof api.getCourseAcademicFoundation>> | null>(null);
   const [announcementTitle, setAnnouncementTitle] = useState('');
   const [announcementContent, setAnnouncementContent] = useState('');
   const [assignmentTitle, setAssignmentTitle] = useState('');
   const [assignmentDescription, setAssignmentDescription] = useState('');
-  const [assignmentDueAt, setAssignmentDueAt] = useState('');
-  const [assignmentMaxPoints, setAssignmentMaxPoints] = useState(100);
-  const [assignmentPublished, setAssignmentPublished] = useState(false);
   const [rosterQuery, setRosterQuery] = useState('');
   const [rosterFilter, setRosterFilter] = useState<'all' | 'support' | 'no-score'>('all');
   const [rosterSort, setRosterSort] = useState<'name' | 'score' | 'activity'>('name');
@@ -121,27 +124,79 @@ export const InstructorWorkspace: React.FC<InstructorWorkspaceProps> = ({ course
   const createFacultyResource = async (resource: 'announcements' | 'assignments') => {
     if (!activeCourseId) return;
     setFacultyActionError(null);
-    setAssignmentPublished(false);
     try {
       await api.createCourseAcademicResource(activeCourseId, resource, resource === 'announcements'
         ? { title: announcementTitle, content: announcementContent, status: 'published' }
-        : {
-          title: assignmentTitle,
-          description: assignmentDescription,
-          dueAt: assignmentDueAt ? new Date(assignmentDueAt).toISOString() : null,
-          maxPoints: assignmentMaxPoints,
-          status: 'published',
-        });
+        : { title: assignmentTitle, description: assignmentDescription, status: 'published' });
       setAnnouncementTitle('');
       setAnnouncementContent('');
       setAssignmentTitle('');
       setAssignmentDescription('');
-      setAssignmentDueAt('');
-      setAssignmentMaxPoints(100);
-      if (resource === 'assignments') setAssignmentPublished(true);
       setFoundation(await api.getCourseAcademicFoundation(activeCourseId));
     } catch (error) {
       setFacultyActionError(error instanceof Error ? error.message : 'Academic resource could not be saved.');
+    }
+  };
+
+  const [publishMaterial, setPublishMaterial] = useState(true);
+  const setDocumentPublication = async (documentId: string, published: boolean) => {
+    setFacultyActionError(null);
+    try {
+      await api.setCourseDocumentPublication(documentId, published);
+      setDocuments((items) => items.map((doc) => doc.id === documentId ? { ...doc, published } : doc));
+    } catch (error) {
+      setFacultyActionError(error instanceof Error ? error.message : 'Document publication could not be updated.');
+    }
+  };
+
+  const retryIndexing = async (documentId: string) => {
+    const courseId = activeCourseId;
+    setFacultyActionError(null);
+    setDocuments((items) => items.map((doc) => doc.id === documentId ? { ...doc, status: 'PROCESSING' } : doc));
+    try {
+      await api.processDocument(documentId, courseId);
+    } catch (error) {
+      setFacultyActionError(error instanceof Error ? error.message : 'Document indexing failed.');
+    }
+    try {
+      setDocuments(await api.getDocuments(courseId));
+    } catch (error) {
+      setDocumentsError(error instanceof Error ? error.message : 'Unable to refresh course documents.');
+    }
+  };
+
+  const uploadCourseMaterial = async () => {
+    if (!activeCourseId || !materialFile) return;
+    setFacultyActionError(null);
+    setDocumentsError(null);
+    setIsUploadingMaterial(true);
+    try {
+      const material = await api.uploadCourseMaterial(activeCourseId, materialFile, {
+        title: materialTitle.trim(),
+        category: materialCategory,
+        ...(publishMaterial ? {} : { publish: false }),
+      });
+      setMaterialTitle('');
+      setMaterialFile(null);
+      if (!material.documentId) {
+        setFacultyActionError('The material was uploaded, but no document record was returned for Tutor indexing.');
+      } else {
+        try {
+          await api.processDocument(material.documentId, activeCourseId);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'Document indexing failed.';
+          setFacultyActionError(`The material was uploaded, but Tutor indexing failed: ${message}`);
+        }
+      }
+      try {
+        setDocuments(await api.getDocuments(activeCourseId));
+      } catch (error) {
+        setDocumentsError(error instanceof Error ? error.message : 'Unable to refresh course documents.');
+      }
+    } catch (error) {
+      setFacultyActionError(error instanceof Error ? error.message : 'Course material upload failed.');
+    } finally {
+      setIsUploadingMaterial(false);
     }
   };
 
@@ -163,6 +218,24 @@ export const InstructorWorkspace: React.FC<InstructorWorkspaceProps> = ({ course
     });
     return () => { active = false; };
   }, [activeCourseId, role, user.id]);
+
+  useEffect(() => {
+    if (activeTab !== 'telemetry' || role !== 'instructor' || !user.id) return;
+    let active = true;
+    setAgentStatus(null);
+    setAgentStatusError(null);
+    setIsAgentStatusLoading(true);
+    api.getAgentStatus().then((status) => {
+      if (active) setAgentStatus(status);
+    }).catch((error: unknown) => {
+      if (active) {
+        setAgentStatusError(error instanceof Error ? error.message : 'Agent status could not be loaded.');
+      }
+    }).finally(() => {
+      if (active) setIsAgentStatusLoading(false);
+    });
+    return () => { active = false; };
+  }, [activeTab, role, user.id]);
 
   if (role !== 'instructor') {
     return (
@@ -307,7 +380,7 @@ export const InstructorWorkspace: React.FC<InstructorWorkspaceProps> = ({ course
           <p className="mt-1.5 text-2xl font-bold text-[#0F172A] tabular-nums">
             {documents.length}
           </p>
-          <span className="text-[11px] text-[#64748B] mt-0.5 block">Document processing is not configured</span>
+          <span className="text-[11px] text-[#64748B] mt-0.5 block">Available to authorized students after indexing</span>
         </Card>
       </div>
 
@@ -325,15 +398,15 @@ export const InstructorWorkspace: React.FC<InstructorWorkspaceProps> = ({ course
         </button>
 
         <button
-          onClick={() => setActiveTab('assignments')}
+          onClick={() => setActiveTab('generator')}
           className={`pb-3 cursor-pointer transition-colors flex items-center gap-1.5 ${
-            activeTab === 'assignments'
+            activeTab === 'generator'
               ? 'border-b-2 border-[#4338CA] text-[#4338CA]'
               : 'hover:text-[#0F172A]'
           }`}
         >
-          <FileCheck className="w-3.5 h-3.5 text-[#4338CA]" />
-          <span>Assignments</span>
+          <Sparkles className="w-3.5 h-3.5 text-[#4338CA]" />
+          <span>AI Assessment Generator</span>
         </button>
 
         <button
@@ -456,123 +529,8 @@ export const InstructorWorkspace: React.FC<InstructorWorkspaceProps> = ({ course
         </Card>
       )}
 
-      {/* TAB 2: COURSE ASSIGNMENTS */}
-      {activeTab === 'assignments' && (
-        <div className="space-y-5">
-          <Card className="space-y-4 p-5">
-            <div>
-              <h2 className="text-sm font-semibold text-[#0F172A]">Assignments · {activeCourse.code}</h2>
-              <p className="mt-1 text-xs text-[#64748B]">
-                Publish a written assignment or generate an AI assessment for students enrolled in this course.
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2" role="group" aria-label="Assignment creation method">
-              <Button
-                type="button"
-                variant={assignmentMode === 'manual' ? 'primary' : 'outline'}
-                onClick={() => setAssignmentMode('manual')}
-              >
-                Manual assignment
-              </Button>
-              <Button
-                type="button"
-                variant={assignmentMode === 'ai' ? 'primary' : 'outline'}
-                onClick={() => setAssignmentMode('ai')}
-                icon={<Sparkles className="h-3.5 w-3.5" />}
-              >
-                AI assessment generator
-              </Button>
-            </div>
-          </Card>
-
-          {assignmentMode === 'manual' ? (
-            <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-              <Card className="space-y-4 p-6">
-                <div>
-                  <h3 className="text-sm font-semibold text-[#0F172A]">Create manual assignment</h3>
-                  <p className="mt-1 text-xs text-[#64748B]">Add instructions, deadline and maximum points before publishing.</p>
-                </div>
-                <label className="block space-y-1">
-                  <span className="text-xs font-semibold text-[#0F172A]">Assignment title</span>
-                  <input
-                    value={assignmentTitle}
-                    onChange={(event) => setAssignmentTitle(event.target.value)}
-                    maxLength={200}
-                    required
-                    placeholder="Assignment title"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-xs font-semibold text-[#0F172A]">Instructions</span>
-                  <textarea
-                    value={assignmentDescription}
-                    onChange={(event) => setAssignmentDescription(event.target.value)}
-                    maxLength={10000}
-                    placeholder="Instructions and requirements"
-                    rows={5}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
-                  />
-                </label>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <label className="block space-y-1">
-                    <span className="text-xs font-semibold text-[#0F172A]">Due date (optional)</span>
-                    <input
-                      type="datetime-local"
-                      value={assignmentDueAt}
-                      onChange={(event) => setAssignmentDueAt(event.target.value)}
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
-                    />
-                  </label>
-                  <label className="block space-y-1">
-                    <span className="text-xs font-semibold text-[#0F172A]">Maximum points</span>
-                    <input
-                      type="number"
-                      min={1}
-                      value={assignmentMaxPoints}
-                      onChange={(event) => setAssignmentMaxPoints(Number(event.target.value))}
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
-                    />
-                  </label>
-                </div>
-                <Button
-                  type="button"
-                  variant="primary"
-                  onClick={() => void createFacultyResource('assignments')}
-                  disabled={!assignmentTitle.trim() || assignmentMaxPoints < 1}
-                  icon={<Upload className="h-3.5 w-3.5" />}
-                >
-                  Publish assignment to class
-                </Button>
-                {assignmentPublished && (
-                  <p className="flex items-center gap-2 rounded-lg border border-green-200 bg-green-50 p-3 text-xs text-green-800" role="status">
-                    <CheckCircle className="h-4 w-4" aria-hidden="true" />
-                    Assignment published for enrolled students.
-                  </p>
-                )}
-              </Card>
-
-              <Card className="space-y-3 p-6">
-                <h3 className="text-sm font-semibold text-[#0F172A]">Published assignments</h3>
-                {foundation?.assignments.length ? (
-                  <ul className="divide-y divide-slate-100">
-                    {foundation.assignments.map((assignment) => (
-                      <li key={assignment.id} className="py-3 first:pt-0 last:pb-0">
-                        <p className="text-xs font-semibold text-[#0F172A]">{assignment.title}</p>
-                        <p className="mt-1 whitespace-pre-wrap text-xs text-[#64748B]">{assignment.description || 'No additional instructions.'}</p>
-                        <p className="mt-1 text-[11px] text-[#64748B]">
-                          {assignment.status} · {assignment.max_points} points
-                          {assignment.due_at ? ` · Due ${new Date(assignment.due_at).toLocaleString()}` : ' · No deadline'}
-                        </p>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="text-xs text-[#64748B]">No assignments have been published for this course yet.</p>
-                )}
-              </Card>
-            </div>
-          ) : (
+      {/* TAB 2: AI ASSESSMENT GENERATOR */}
+      {activeTab === 'generator' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Form Side (5 cols) */}
           <div className="lg:col-span-5 space-y-4">
@@ -785,8 +743,6 @@ export const InstructorWorkspace: React.FC<InstructorWorkspaceProps> = ({ course
             )}
           </div>
         </div>
-          )}
-        </div>
       )}
 
       {/* TAB 3: CURRICULUM & SYLLABUS VECTOR STORE */}
@@ -798,12 +754,63 @@ export const InstructorWorkspace: React.FC<InstructorWorkspaceProps> = ({ course
                 Course Documents
               </h2>
               <p className="text-xs text-[#64748B]">
-                Files are stored securely. Text extraction, embeddings, and tutor retrieval are not configured.
+                Upload course materials to private storage and index them for authorized student Tutor responses.
               </p>
             </div>
-            <Badge variant="indigo">Processing unavailable</Badge>
+            <Badge variant="indigo">Private course storage</Badge>
           </div>
 
+          <div className="grid gap-3 rounded-xl border border-[#E2E8F0] bg-slate-50/60 p-4 md:grid-cols-2">
+            <div className="space-y-2">
+              <label htmlFor="faculty-material-title" className="text-xs font-semibold text-[#0F172A]">Document title</label>
+              <input
+                id="faculty-material-title"
+                value={materialTitle}
+                onChange={(event) => setMaterialTitle(event.target.value)}
+                maxLength={200}
+                placeholder="Course syllabus"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+              />
+              <label htmlFor="faculty-material-category" className="text-xs font-semibold text-[#0F172A]">Document category</label>
+              <select
+                id="faculty-material-category"
+                value={materialCategory}
+                onChange={(event) => setMaterialCategory(event.target.value as CourseMaterialCategory)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+              >
+                <option value="syllabus">Syllabus</option>
+                <option value="course_pdf">Course notes</option>
+                <option value="pyq">Previous questions</option>
+                <option value="ppt">Slides</option>
+                <option value="other">Other</option>
+              </select>
+            </div>
+            <div className="flex flex-col justify-end gap-3">
+              <label htmlFor="faculty-material-file" className="text-xs font-semibold text-[#0F172A]">Course document (PDF, DOCX, TXT, or MD; up to 10 MB)</label>
+              <input
+                id="faculty-material-file"
+                type="file"
+                accept=".pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown"
+                onChange={(event) => setMaterialFile(event.target.files?.[0] || null)}
+                className="w-full text-xs text-[#64748B] file:mr-3 file:rounded-md file:border-0 file:bg-white file:px-3 file:py-2 file:text-xs file:font-semibold file:text-[#4338CA]"
+              />
+              <Button
+                type="button"
+                variant="primary"
+                onClick={() => void uploadCourseMaterial()}
+                disabled={isUploadingMaterial || !materialTitle.trim() || !materialFile}
+                isLoading={isUploadingMaterial}
+                icon={<Upload className="h-3.5 w-3.5" />}
+              >
+                {isUploadingMaterial ? 'Uploading and indexing…' : 'Upload and index'}
+              </Button>
+            </div>
+          </div>
+
+          <label className="flex items-center gap-2 text-xs text-slate-600">
+            <input type="checkbox" checked={publishMaterial} onChange={(event) => setPublishMaterial(event.target.checked)} />
+            Publish to enrolled students on upload
+          </label>
           <div className="space-y-3">
             {documents.map((doc) => (
               <div
@@ -815,12 +822,23 @@ export const InstructorWorkspace: React.FC<InstructorWorkspaceProps> = ({ course
                     <FileText className="w-4 h-4 text-[#4338CA]" />
                     <span className="text-xs font-bold text-[#0F172A]">{doc.title}</span>
                   </div>
-                  <Badge variant={doc.status === 'FAILED' ? 'red' : 'indigo'}>{doc.status}</Badge>
+                  <div className="flex flex-wrap gap-2">
+                    <Badge variant={doc.status === 'FAILED' ? 'red' : 'indigo'}>{{ UPLOADED: 'Uploaded', PROCESSING: 'Processing', READY: 'Indexed', FAILED: 'Failed' }[doc.status]}</Badge>
+                    {doc.published && <Badge variant="indigo">Published</Badge>}
+                  </div>
                 </div>
 
                 <p className="text-xs text-[#64748B] leading-relaxed">
-                  {doc.vectorStatus || 'Document processing is not configured.'}
+                  {doc.vectorStatus || 'Uploaded; not processed for Tutor retrieval.'}
                 </p>
+                <Button type="button" variant="outline" size="sm" onClick={() => void setDocumentPublication(doc.id, !doc.published)}>
+                  {doc.published ? 'Unpublish' : 'Publish'}
+                </Button>
+                {(doc.status === 'UPLOADED' || doc.status === 'FAILED') && (
+                  <Button type="button" variant="outline" size="sm" onClick={() => void retryIndexing(doc.id)}>
+                    {doc.status === 'FAILED' ? 'Retry indexing' : 'Index document'}
+                  </Button>
+                )}
 
                 <div className="flex items-center gap-4 text-[11px] text-[#64748B] pt-1">
                   <span>File Size: <strong className="text-[#0F172A]">{doc.fileSize}</strong></span>
@@ -837,17 +855,47 @@ export const InstructorWorkspace: React.FC<InstructorWorkspaceProps> = ({ course
               <textarea value={announcementContent} onChange={(event) => setAnnouncementContent(event.target.value)} placeholder="Message for enrolled students" rows={3} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs" />
               <Button type="button" variant="primary" onClick={() => void createFacultyResource('announcements')} disabled={!announcementTitle.trim() || !announcementContent.trim()}>Publish announcement</Button>
             </div>
+            <div className="space-y-2">
+              <h3 className="text-xs font-semibold text-[#0F172A]">Create assignment</h3>
+              <input value={assignmentTitle} onChange={(event) => setAssignmentTitle(event.target.value)} placeholder="Assignment title" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs" />
+              <textarea value={assignmentDescription} onChange={(event) => setAssignmentDescription(event.target.value)} placeholder="Instructions and requirements" rows={3} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs" />
+              <Button type="button" variant="primary" onClick={() => void createFacultyResource('assignments')} disabled={!assignmentTitle.trim()}>Publish assignment</Button>
+            </div>
           </div>
+          {foundation?.assignments.length ? <p className="text-xs text-[#64748B]">{foundation.assignments.length} assignment(s) published for this course.</p> : null}
         </Card>
       )}
 
       {/* TAB 4: SERVICE STATUS */}
       {activeTab === 'telemetry' && (
-        <Card className="p-6 space-y-2">
-          <h2 className="text-sm font-semibold text-[#0F172A]">AI and retrieval services are not configured</h2>
-          <p className="text-xs text-[#64748B]">
-            This deployment does not currently provide AI-provider calls, document extraction, embeddings, or agent telemetry. No service latency or grounding metrics are available.
-          </p>
+        <Card className="p-6 space-y-3">
+          <div className="flex items-center gap-2">
+            <Server className="h-4 w-4 text-[#4338CA]" aria-hidden="true" />
+            <h2 className="text-sm font-semibold text-[#0F172A]">AI agent and retrieval status</h2>
+          </div>
+          {isAgentStatusLoading && <p className="text-xs text-[#64748B]" role="status">Loading service status…</p>}
+          {agentStatusError && (
+            <p className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-700" role="alert">
+              Agent status could not be verified: {agentStatusError}
+            </p>
+          )}
+          {agentStatus && (
+            <>
+              <p className="text-xs text-[#64748B]">
+                Document retrieval is {agentStatus.rag_available ? 'available' : 'not verified or unavailable'}.
+              </p>
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {agentStatus.agents.map((agent) => (
+                  <div key={agent.agent_id} className="flex items-center justify-between rounded-lg border border-slate-200 p-3 text-xs">
+                    <span className="font-medium text-slate-800">{agent.agent_id.replaceAll('_', ' ')}</span>
+                    <span className={agent.status === 'available' ? 'text-green-700' : agent.status === 'degraded' ? 'text-amber-700' : 'text-red-700'}>
+                      {agent.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
         </Card>
       )}
 

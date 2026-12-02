@@ -11,7 +11,6 @@ import {
   LearningPathNode,
   ChatSession,
   ChatMessage,
-  AgentLayerStep,
   ApiHealthResponse,
   StudyPlannerTask,
   FacultyAssessmentDraft,
@@ -26,11 +25,11 @@ import {
   AcademicDocument,
   VerifiedSubjectMark,
   VerifiedSemesterResult,
+  OfficialExamStudentResult,
   CourseMaterial,
-  CourseMaterialCategory,
-  LearningAssignmentDetail,
-  LearningAssignmentHistory
+  CourseMaterialCategory
 } from '../types';
+import type { AssignmentAnswers, AssignmentDetail, AssignmentSubject, AssignmentSummary, NewAssignmentRequest } from '../types/assignments';
 import {
   INITIAL_COURSES,
   INITIAL_DOCUMENTS,
@@ -142,6 +141,7 @@ export class ApiClient {
   private token: string | null = null;
   private isLiveAvailable: boolean | null = null;
   private lastPingTime: number = 0;
+  private readonly generatedPracticeAssessments = new Map<string, Assessment>();
 
   constructor() {
     this.baseUrl = localStorage.getItem(STORAGE_KEYS.API_BASE_URL) || DEFAULT_API_BASE_URL;
@@ -522,6 +522,10 @@ export class ApiClient {
         `The AI agent service returned an invalid response.${requestId ? ` Request ID: ${requestId}` : ''}`,
       );
     }
+    if (response.ok && Array.isArray(payload) && (!options.method || options.method === 'GET')
+      && /^\/agents\/assignments(?:\/catalog)?$/.test(endpoint)) {
+      return payload as T;
+    }
     if (!isRecord(payload)) {
       const requestId = response.headers?.get('x-request-id');
       throw new ApiError(
@@ -556,6 +560,23 @@ export class ApiClient {
       return res.data;
     }
     throw res.error ?? new ApiError(503, 'Authentication service unavailable.');
+  }
+
+  public async managePilot<T>(institutionId: string,
+    action: 'load' | 'save' | 'preview' | 'stage' | 'admit' | 'setEmployeeId',
+    payload?: Record<string, unknown>, rosterId?: string): Promise<T> {
+    const base = `/admin/institutions/${encodeURIComponent(institutionId)}/pilot`;
+    const rosterBase = `${base}/roster/${encodeURIComponent(rosterId || '')}`;
+    const endpoint = action === 'admit' ? `${rosterBase}/admit`
+      : action === 'setEmployeeId' ? `${rosterBase}/employee-id`
+      : action === 'preview' || action === 'stage' ? `${base}/roster` : base;
+    const response = await this.request<T>(endpoint, {
+      method: action === 'load' ? 'GET' : action === 'save' ? 'PUT'
+        : action === 'setEmployeeId' ? 'PATCH' : 'POST',
+      ...(payload ? { body: JSON.stringify({ ...payload, ...(action === 'stage' ? { commit: true } : {}) }) } : {}),
+    });
+    if (response.isLive && response.data) return response.data;
+    throw response.error ?? new ApiError(503, 'The pilot request could not be completed.');
   }
 
   public async getAdminCourseAssignments(): Promise<{
@@ -635,12 +656,18 @@ export class ApiClient {
     id: string;
     email: string;
     isApproved: boolean | null;
+    isActive: boolean;
+    rollNumber: string | null;
+    employeeId: string | null;
     branchId: string | null;
   }>> {
     const res = await this.request<Array<{
       id: string;
       email: string;
       isApproved: boolean | null;
+      isActive: boolean;
+      rollNumber: string | null;
+      employeeId: string | null;
       branchId: string | null;
     }>>(
       `/admin/institutions/${encodeURIComponent(institutionId)}/students`,
@@ -737,6 +764,16 @@ export class ApiClient {
     }
   }
 
+  public async setStudentAccountStatus(institutionId: string, profileId: string, isActive: boolean): Promise<void> {
+    const res = await this.request<{ id: string; isActive: boolean }>(
+      `/admin/institutions/${encodeURIComponent(institutionId)}/students/${encodeURIComponent(profileId)}/status`,
+      { method: 'PATCH', body: JSON.stringify({ isActive }) },
+    );
+    if (!res.isLive || res.data?.isActive !== isActive) {
+      throw res.error ?? new ApiError(503, 'Student account status could not be confirmed.');
+    }
+  }
+
   public async assignUserToInstitution(institutionId: string, profileId: string): Promise<void> {
     const res = await this.request<{ id: string }>(
       `/admin/institutions/${encodeURIComponent(institutionId)}/assign-user`,
@@ -761,7 +798,7 @@ export class ApiClient {
     code: string;
     title: string;
     description: string;
-    facultyId: string;
+    facultyId: string | null;
     branchId: string;
   }): Promise<number> {
     const res = await this.request<{ success: boolean; enrolledStudentCount: number }>('/admin/courses', {
@@ -784,6 +821,100 @@ export class ApiClient {
     const res = await this.request(`/courses/${encodeURIComponent(courseId)}/academic-foundation`);
     if (res.isLive && res.data) return res.data as Awaited<ReturnType<ApiClient['getCourseAcademicFoundation']>>;
     throw res.error ?? new ApiError(503, 'Course academic information is unavailable.');
+  }
+
+  private async officialExamRequest<T>(path: string, method = 'GET', payload?: unknown): Promise<T> {
+    const response = await this.request<T>(path, { method, body: payload === undefined ? undefined : JSON.stringify(payload) });
+    if (response.isLive && response.data) return response.data;
+    throw response.error ?? new ApiError(503, 'Official examinations are unavailable.');
+  }
+
+  public listOfficialExams(courseId: string) {
+    return this.officialExamRequest<Array<{ id: string; title: string; status: string; maximumMarks: number }>>(
+      `/faculty/courses/${encodeURIComponent(courseId)}/official-examinations`);
+  }
+
+  public parseOfficialExamFile(fileType: 'pdf' | 'docx' | 'text' | 'xlsx', data: string) {
+    return this.officialExamRequest<{
+      csv?: string;
+      questions?: Array<{ questionNumber: number; questionText: string }>;
+    }>('/agents/faculty/exam-file', 'POST', { file_type: fileType, data });
+  }
+
+  public async uploadOfficialExamQuestionPaper(examId: string, file: File) {
+    const body = new FormData();
+    body.append('file', file);
+    const response = await this.request<{
+      paperId: string; examinationId: string; fileName: string; fileType: string; fileSizeBytes: number;
+    }>(`/faculty/official-examinations/${encodeURIComponent(examId)}/question-paper`, { method: 'POST', body });
+    if (response.isLive && response.data) return response.data;
+    throw response.error ?? new ApiError(503, 'Question paper upload failed.');
+  }
+
+  public extractOfficialExamQuestionPaper(courseId: string, examId: string, paperId: string) {
+    return this.officialExamRequest<{
+      questions: Array<{ questionNumber: number; questionText: string; pageNumber: number | null }>;
+      pageCount: number; ocrPages: number[]; extractedCharacterCount: number;
+    }>('/agents/official-exams/extract', 'POST', { courseId, examinationId: examId, paperId });
+  }
+
+  public async parseOfficialExamWorkbook(file: File) {
+    const body = new FormData();
+    body.append('file', file);
+    const response = await this.request<{ csv: string; sheetName: string; rowCount: number }>(
+      '/agents/official-exams/parse-workbook', { method: 'POST', body });
+    if (response.isLive && response.data) return response.data;
+    throw response.error ?? new ApiError(503, 'The Excel workbook could not be parsed.');
+  }
+
+  public suggestOfficialExamMappings(
+    courseId: string,
+    examId: string,
+    questions: Array<{ questionNumber: number; questionText: string }>,
+  ) {
+    return this.officialExamRequest<{ mappings: Array<{
+      questionNumber: number; unitId: string | null; unitTitle: string | null;
+      topicId: string | null; topicTitle: string | null; outcomeId: string | null; outcomeCode: string | null;
+      rationale: string;
+    }> }>('/agents/official-exams/suggest-mappings', 'POST', {
+      courseId, examinationId: examId, questions,
+    });
+  }
+
+  public createOfficialExam(courseId: string, details: { title: string; examinationType: string; maximumMarks: number; requestKey: string }) {
+    return this.officialExamRequest<{ id: string }>(
+      `/faculty/courses/${encodeURIComponent(courseId)}/official-examinations`, 'POST', details);
+  }
+
+  public getOfficialExam(examId: string) {
+    return this.officialExamRequest<{
+      examination: { id: string; title: string; status: string; maximumMarks: number };
+      questions: Array<{ question_number: number; question_text: string; maximum_marks: number;
+        course_unit_id: string | null; course_outcome_id: string | null; topic_id: string | null;
+        topic_title: string | null; mapping_confirmed: boolean }>;
+      marks: Array<{ studentId: string; rollNumber: string; marks: number }>;
+      auditHistory: Array<{ id: string; previous_marks: number; next_marks: number; correction_reason: string; changed_at: string }>;
+    }>(`/faculty/official-examinations/${encodeURIComponent(examId)}`);
+  }
+
+  public saveOfficialExamQuestions(examId: string, questions: Array<{
+    questionNumber: number; questionText: string; maximumMarks: number; courseUnitId: string | null;
+    courseOutcomeId: string | null; topicId: string | null; topicTitle: string | null; mappingConfirmed: boolean;
+  }>) {
+    return this.officialExamRequest(`/faculty/official-examinations/${encodeURIComponent(examId)}/questions`, 'PUT', { questions });
+  }
+
+  public importOfficialExamMarks(examId: string, details: { csv: string; preview: boolean; requestKey: string; correctionReason: string }) {
+    return this.officialExamRequest<{ rows?: Array<{ rollNumber: string; marks: number }>; savedCount?: number; duplicate?: boolean }>(
+      `/faculty/official-examinations/${encodeURIComponent(examId)}/marks/import`, 'POST', details);
+  }
+
+  public publishOfficialExam(examId: string) {
+    return this.officialExamRequest(`/faculty/official-examinations/${encodeURIComponent(examId)}/publish`, 'POST');
+  }
+
+  public getOfficialExamResults() {
+    return this.officialExamRequest<OfficialExamStudentResult[]>('/me/official-exam-results');
   }
 
   public async getAnnouncements(): Promise<Array<{ id: string; course_id: string; title: string; content: string; published_at: string | null; created_at: string }>> {
@@ -839,123 +970,49 @@ export class ApiClient {
     throw res.error ?? new ApiError(503, 'Attendance branches are unavailable.');
   }
 
-  public async getAttendanceSummary(filters: { courseId?: string; from?: string; to?: string } = {}): Promise<Array<{ courseId: string; total: number; present: number; absent: number; late: number; excused: number; percentage: number }>> {
+  public async getAttendanceSummary(filters: { courseId?: string; from?: string; to?: string } = {}): Promise<Array<{ courseId: string; total: number; present: number; absent: number; late: number; excused: number; percentage: number; minimumPercentage: number | null; classesToReachMinimum: number | null }>> {
     const query = new URLSearchParams(Object.entries(filters).filter(([, value]) => value) as Array<[string, string]>).toString();
-    const res = await this.request<Array<{ courseId: string; total: number; present: number; absent: number; late: number; excused: number; percentage: number }>>(`/attendance/summary${query ? `?${query}` : ''}`);
+    const res = await this.request<Array<{ courseId: string; total: number; present: number; absent: number; late: number; excused: number; percentage: number; minimumPercentage: number | null; classesToReachMinimum: number | null }>>(`/attendance/summary${query ? `?${query}` : ''}`);
     if (res.isLive && res.data) return res.data;
     throw res.error ?? new ApiError(503, 'Attendance summary is unavailable.');
   }
 
-  public async getAttendanceReport(filters: { branchId?: string; semesterId?: string; courseId?: string; from?: string; to?: string } = {}): Promise<Array<{ courseId: string; branchId: string; semesterId: string | null; date: string; studentId: string; total: number; present: number; absent: number; late: number; excused: number; percentage: number }>> {
+  public async getAttendancePolicy(courseId?: string): Promise<{ institutionId: string; minimumPercentage: number | null; updatedAt: string | null }> {
+    const query = courseId ? `?courseId=${encodeURIComponent(courseId)}` : '';
+    const res = await this.request<{ institutionId: string; minimumPercentage: number | null; updatedAt: string | null }>(`/attendance/policy${query}`);
+    if (res.isLive && res.data) return res.data;
+    throw res.error ?? new ApiError(503, 'Attendance policy is unavailable.');
+  }
+
+  public async setAttendancePolicy(minimumPercentage: number): Promise<{ institutionId: string; minimumPercentage: number; updatedAt: string }> {
+    const res = await this.request<{ institutionId: string; minimumPercentage: number; updatedAt: string }>('/attendance/policy', {
+      method: 'PUT',
+      body: JSON.stringify({ minimumPercentage }),
+    });
+    if (res.isLive && res.data) return res.data;
+    throw res.error ?? new ApiError(503, 'Attendance policy could not be saved.');
+  }
+
+  public async getAttendanceReport(filters: { branchId?: string; courseId?: string; from?: string; to?: string } = {}): Promise<Array<{ courseId: string; branchId: string | null; studentId: string; studentName: string; rollNumber: string; email: string; total: number; present: number; absent: number; late: number; excused: number; percentage: number }>> {
     const query = new URLSearchParams(Object.entries(filters).filter(([, value]) => value) as Array<[string, string]>).toString();
-    const res = await this.request<Array<{ courseId: string; branchId: string; semesterId: string | null; date: string; studentId: string; total: number; present: number; absent: number; late: number; excused: number; percentage: number }>>(`/attendance/report${query ? `?${query}` : ''}`);
+    const res = await this.request<Array<{ courseId: string; branchId: string | null; studentId: string; studentName: string; rollNumber: string; email: string; total: number; present: number; absent: number; late: number; excused: number; percentage: number }>>(`/attendance/report${query ? `?${query}` : ''}`);
     if (res.isLive && res.data) return res.data;
     throw res.error ?? new ApiError(503, 'Attendance report is unavailable.');
   }
 
-  public async getAttendanceActivity(filters: { branchId?: string; semesterId?: string; courseId?: string; from?: string; to?: string } = {}): Promise<Array<{
-    courseId: string;
-    branchId: string;
-    semesterId: string | null;
-    facultyId: string;
-    sessions: number;
-    latestSessionDate: string;
-    latestCreatedAt: string;
-  }>> {
-    const query = new URLSearchParams(Object.entries(filters).filter(([, value]) => value) as Array<[string, string]>).toString();
-    const res = await this.request<Array<{
-      courseId: string;
-      branchId: string;
-      semesterId: string | null;
-      facultyId: string;
-      sessions: number;
-      latestSessionDate: string;
-      latestCreatedAt: string;
-    }>>(`/attendance/activity${query ? `?${query}` : ''}`);
-    if (res.isLive && res.data) return res.data;
-    throw res.error ?? new ApiError(503, 'Attendance activity is unavailable.');
-  }
-
-  public async getAttendanceRoster(courseId: string): Promise<Array<{ student_id: string; studentCode: string; studentName: string; email: string }>> {
-    const res = await this.request<Array<{ student_id: string; studentCode: string; studentName: string; email: string }>>(`/attendance/courses/${encodeURIComponent(courseId)}/roster`);
+  public async getAttendanceRoster(courseId: string): Promise<Array<{ student_id: string; profiles?: { id: string; email: string; full_name?: string; roll_number?: string } }>> {
+    const res = await this.request<Array<{ student_id: string; profiles?: { id: string; email: string; full_name?: string; roll_number?: string } }>>(`/attendance/courses/${encodeURIComponent(courseId)}/roster`);
     if (res.isLive && res.data) return res.data;
     throw res.error ?? new ApiError(503, 'Attendance roster is unavailable.');
   }
 
-  public async previewAttendanceUpload(courseId: string, file: File): Promise<{
-    totalRows: number;
-    validCount: number;
-    invalidCount: number;
-    duplicateCount: number;
-    unknownCount: number;
-    rows: Array<{
-      rowNumber: number | null;
-      studentId: string | null;
-      studentCode: string | null;
-      studentName: string;
-      email: string;
-      status: string;
-      issues: string[];
-    }>;
-    validRecords: Array<{ studentId: string; status: string }>;
-  }> {
-    const formData = new FormData();
-    formData.append('courseId', courseId);
-    formData.append('file', file);
-    const res = await this.request<{
-      totalRows: number;
-      validCount: number;
-      invalidCount: number;
-      duplicateCount: number;
-      unknownCount: number;
-      rows: Array<{
-        rowNumber: number | null;
-        studentId: string | null;
-        studentCode: string | null;
-        studentName: string;
-        email: string;
-        status: string;
-        issues: string[];
-      }>;
-      validRecords: Array<{ studentId: string; status: string }>;
-    }>('/attendance/upload/preview', { method: 'POST', body: formData }, true);
+  public async getAttendanceSession(sessionId: string): Promise<{ session: Record<string, unknown>; records: Array<{ id: string; student_id: string; status: string; profiles?: { id: string; email: string; full_name?: string; roll_number?: string } }>; topics: Array<{ course_unit_id: string }> }> {
+    const res = await this.request<{ session: Record<string, unknown>; records: Array<{ id: string; student_id: string; status: string; profiles?: { id: string; email: string; full_name?: string; roll_number?: string } }>; topics: Array<{ course_unit_id: string }> }>(`/attendance/sessions/${encodeURIComponent(sessionId)}`);
     if (res.isLive && res.data) return res.data;
-    throw res.error ?? new ApiError(503, 'Attendance upload preview is unavailable.');
+    throw res.error ?? new ApiError(503, 'Attendance session could not be loaded.');
   }
 
-  public async downloadAttendanceTemplate(courseId: string, format: 'csv' | 'xlsx'): Promise<void> {
-    if (!isDemoMode()) await this.getFreshAccessToken();
-    const headers: Record<string, string> = { Accept: '*/*' };
-    if (this.token) headers.Authorization = `Bearer ${this.token}`;
-    const response = await fetch(
-      `${this.baseUrl}/attendance/courses/${encodeURIComponent(courseId)}/template?format=${format}`,
-      { headers },
-    );
-    if (!response.ok) {
-      let detail = response.statusText;
-      try {
-        const body = await response.json() as { detail?: string; message?: string };
-        detail = body.detail || body.message || detail;
-      } catch {
-        // Keep the HTTP status as the surfaced error when no JSON body is returned.
-      }
-      throw new ApiError(response.status, `HTTP ${response.status}: ${detail}`, detail);
-    }
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `attendance-template.${format}`;
-    anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
-
-  public async createAttendanceSession(
-    courseId: string,
-    sessionDate: string,
-    title: string,
-    records: Array<{ studentId: string; status: string }>,
-  ): Promise<{ session: Record<string, unknown>; records: Array<Record<string, unknown>> }> {
+  public async createAttendanceSession(courseId: string, sessionDate: string, title: string, records: Array<{ studentId: string; status: string }>): Promise<{ session: Record<string, unknown>; records: Array<Record<string, unknown>> }> {
     const res = await this.request<{ session: Record<string, unknown>; records: Array<Record<string, unknown>> }>('/attendance/sessions', {
       method: 'POST',
       body: JSON.stringify({ courseId, sessionDate, title, records }),
@@ -964,46 +1021,20 @@ export class ApiClient {
     throw res.error ?? new ApiError(503, 'Attendance session could not be created.');
   }
 
-  public async getAttendanceSession(sessionId: string): Promise<{
-    session: Record<string, unknown>;
-    records: Array<{
-      id: string;
-      student_id: string;
-      status: string;
-      marked_at: string;
-      studentCode: string;
-      studentName: string;
-      email: string;
-    }>;
-    corrections: Array<Record<string, unknown>>;
-  }> {
-    const res = await this.request<{
-      session: Record<string, unknown>;
-      records: Array<{
-        id: string;
-        student_id: string;
-        status: string;
-        marked_at: string;
-        studentCode: string;
-        studentName: string;
-        email: string;
-      }>;
-      corrections: Array<Record<string, unknown>>;
-    }>(`/attendance/sessions/${encodeURIComponent(sessionId)}`);
-    if (res.isLive && res.data) return res.data;
-    throw res.error ?? new ApiError(503, 'Attendance session details are unavailable.');
-  }
-
-  public async saveAttendance(
-    sessionId: string,
-    records: Array<{ studentId: string; status: string }>,
-    correctionReason: string,
-  ): Promise<void> {
+  public async saveAttendance(sessionId: string, records: Array<{ studentId: string; status: string }>, correctionReason: string): Promise<void> {
     const res = await this.request(`/attendance/sessions/${encodeURIComponent(sessionId)}`, {
       method: 'PUT',
       body: JSON.stringify({ records, correctionReason }),
     });
     if (!res.isLive) throw res.error ?? new ApiError(503, 'Attendance could not be saved.');
+  }
+
+  public async setAttendanceSessionTopics(sessionId: string, courseUnitIds: string[]): Promise<void> {
+    const res = await this.request(`/attendance/sessions/${encodeURIComponent(sessionId)}/topics`, {
+      method: 'PUT',
+      body: JSON.stringify({ courseUnitIds }),
+    });
+    if (!res.isLive) throw res.error ?? new ApiError(503, 'Verified session topics could not be saved.');
   }
 
   public async getProjects(): Promise<Array<Record<string, unknown>>> {
@@ -1012,7 +1043,21 @@ export class ApiClient {
     throw res.error ?? new ApiError(503, 'Projects are unavailable.');
   }
 
-  public async createProject(payload: { title: string; abstract: string; description: string; courseId?: string }): Promise<Record<string, unknown>> {
+  public async getProjectGuideOptions(projectId?: string): Promise<Array<{ courseId: string; courseTitle: string; guideId: string; guideName: string }>> {
+    const query = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    const res = await this.request<Array<{ courseId: string; courseTitle: string; guideId: string; guideName: string }>>(`/projects/guide-options${query}`);
+    if (res.isLive && res.data) return res.data;
+    throw res.error ?? new ApiError(503, 'Project guide options are unavailable.');
+  }
+
+  public async assignProjectGuide(projectId: string, guideId: string): Promise<void> {
+    const res = await this.request(`/projects/${encodeURIComponent(projectId)}/guide`, {
+      method: 'PATCH', body: JSON.stringify({ guideId }),
+    });
+    if (!res.isLive) throw res.error ?? new ApiError(503, 'Project guide could not be assigned.');
+  }
+
+  public async createProject(payload: { title: string; abstract: string; description: string; courseId?: string; guideId?: string }): Promise<Record<string, unknown>> {
     const res = await this.request<Record<string, unknown>>('/projects', { method: 'POST', body: JSON.stringify(payload) });
     if (res.isLive && res.data) return res.data;
     throw res.error ?? new ApiError(503, 'Project could not be registered.');
@@ -1272,12 +1317,13 @@ export class ApiClient {
   public async uploadCourseMaterial(
     courseId: string,
     file: File,
-    payload: { title: string; category: CourseMaterialCategory; description?: string },
+    payload: { title: string; category: CourseMaterialCategory; description?: string; publish?: boolean },
   ): Promise<CourseMaterial> {
     const body = new FormData();
     body.append('file', file);
     body.append('title', payload.title);
     body.append('category', payload.category);
+    if (payload.publish !== undefined) body.append('publish', String(payload.publish));
     if (payload.description?.trim()) body.append('description', payload.description.trim());
     const response = await this.request<CourseMaterial>(
       `/courses/${encodeURIComponent(courseId)}/materials`,
@@ -1286,6 +1332,13 @@ export class ApiClient {
     );
     if (response.isLive && response.data) return response.data;
     throw response.error ?? new ApiError(503, 'Course material upload failed.');
+  }
+
+  public async setCourseDocumentPublication(documentId: string, published: boolean): Promise<void> {
+    const res = await this.request(`/course-documents/${encodeURIComponent(documentId)}/publication`, {
+      method: 'PATCH', body: JSON.stringify({ published }),
+    });
+    if (!res.isLive) throw res.error ?? new ApiError(503, 'Document publication could not be updated.');
   }
 
   public async updateCourseMaterial(
@@ -1519,11 +1572,11 @@ export class ApiClient {
 
   public async submitAssessment(submission: AssessmentSubmission): Promise<AssessmentResult> {
     if (submission.aiGenerated) {
-      const workflow = await this.submitPracticeAssessment(
-        submission.assessmentId,
-        submission.answers,
-        submission.timeSpentSeconds,
-      );
+      const assessment = this.generatedPracticeAssessments.get(submission.assessmentId);
+      if (!assessment) {
+        throw new ApiError(404, 'This generated practice assessment has expired. Generate it again to continue.');
+      }
+      const workflow = await this.submitPracticeAssessment(submission.assessmentId, submission.answers);
       const result = workflow.data;
       const rawQuestions = result.questionResults;
       if (
@@ -1537,72 +1590,65 @@ export class ApiClient {
         if (!isRecord(item) || typeof item.questionId !== 'string' || typeof item.questionText !== 'string') {
           return [];
         }
+        const score = typeof item.score === 'number' ? item.score : 0;
+        const selectedOption = submission.answers[item.questionId];
         return [{
           questionId: item.questionId,
           questionText: item.questionText,
-          selectedOption: typeof item.selectedOption === 'number' ? item.selectedOption : -1,
-          selectedAnswer: typeof item.selectedAnswer === 'string' || typeof item.selectedAnswer === 'number'
-            ? item.selectedAnswer
-            : '',
-          correctOption: typeof item.correctOption === 'number' ? item.correctOption : undefined,
-          correctAnswer: typeof item.correctAnswer === 'string' ? item.correctAnswer : undefined,
-          isCorrect: typeof item.isCorrect === 'boolean' ? item.isCorrect : undefined,
-          explanation: typeof item.explanation === 'string' ? item.explanation : '',
-          topic: typeof item.topic === 'string' ? item.topic : '',
-          score: typeof item.score === 'number' ? item.score : 0,
+          selectedOption: typeof selectedOption === 'number' ? selectedOption : -1,
+          isCorrect: score >= 70,
+          explanation: typeof item.feedback === 'string' ? item.feedback : '',
         }];
       });
       if (questionResults.length !== result.totalQuestions) {
         throw new ApiError(502, 'The AI service returned an incomplete practice assessment result.');
       }
-      const topicBreakdown = Array.isArray(result.topicBreakdown)
-        ? result.topicBreakdown.flatMap((item) => {
-          if (!isRecord(item) || typeof item.topic !== 'string'
-            || typeof item.score !== 'number' || typeof item.total !== 'number'
-            || typeof item.percentage !== 'number') return [];
-          return [{
-            topic: item.topic,
-            score: item.score,
-            total: item.total,
-            percentage: item.percentage,
-          }];
-        })
+      const topicScores = new Map<string, { score: number; total: number }>();
+      for (const [index, item] of rawQuestions.entries()) {
+        if (!isRecord(item) || typeof item.topic !== 'string') continue;
+        const topic = topicScores.get(item.topic) || { score: 0, total: 0 };
+        topic.total += 1;
+        if (typeof item.score === 'number' && item.score >= 70) topic.score += 1;
+        topicScores.set(item.topic, topic);
+      }
+      const followUpList = isRecord(result.recommendations)
+        && Array.isArray(result.recommendations.recommendations)
+        ? result.recommendations.recommendations
         : [];
-      const followUp = isRecord(result.recommendedFollowUp) ? result.recommendedFollowUp : {};
-      const suggestedTopic = typeof followUp.topic === 'string' ? followUp.topic : 'your completed topics';
+      const followUp = followUpList.find(isRecord);
+      const handoff = isRecord(result.adaptiveHandoff) ? result.adaptiveHandoff : {};
+      const focus = Array.isArray(handoff.focus) ? handoff.focus.find(isRecord) : undefined;
+      const suggestedTopic = typeof focus?.topic === 'string' ? focus.topic : typeof followUp?.topic === 'string'
+        ? followUp.topic
+        : assessment.topic;
+      this.generatedPracticeAssessments.delete(submission.assessmentId);
       return {
-        submissionId: typeof result.submissionId === 'string' ? result.submissionId : '',
-        assessmentId: submission.assessmentId,
-        courseId: typeof result.courseId === 'string' ? result.courseId : undefined,
-        assessmentTitle: typeof result.assessmentTitle === 'string' ? result.assessmentTitle : 'Practice assignment',
-        courseCode: typeof result.courseCode === 'string' ? result.courseCode : '',
-        score: typeof result.marksObtained === 'number'
-          ? result.marksObtained
-          : questionResults.filter((item) => item.isCorrect).length,
-        marksObtained: typeof result.marksObtained === 'number' ? result.marksObtained : undefined,
-        maximumScore: typeof result.maximumScore === 'number' ? result.maximumScore : result.totalQuestions,
+        submissionId: typeof result.submissionId === 'string' ? result.submissionId : `practice-${Date.now()}`,
+        assessmentId: assessment.id,
+        assessmentTitle: assessment.title,
+        courseCode: assessment.courseCode,
+        score: questionResults.filter((item) => item.isCorrect).length,
         totalQuestions: result.totalQuestions,
         percentage: result.percentage,
-        passed: result.percentage >= 70,
-        completedAt: typeof result.completedAt === 'string' ? result.completedAt : '',
-        timeSpentSeconds: typeof result.timeSpentSeconds === 'number'
-          ? result.timeSpentSeconds
-          : submission.timeSpentSeconds,
-        topicBreakdown,
+        passed: result.percentage >= assessment.passingScore,
+        completedAt: typeof result.completedAt === 'string' ? result.completedAt : new Date().toISOString(),
+        timeSpentSeconds: submission.timeSpentSeconds,
+        topicBreakdown: [...topicScores.entries()].map(([topic, value]) => ({
+          topic,
+          score: value.score,
+          total: value.total,
+          percentage: Math.round(value.score / value.total * 100),
+        })),
         questionResults,
         recommendedFollowUp: {
           topic: suggestedTopic,
-          reason: typeof followUp.reason === 'string' ? followUp.reason : 'Review the topics identified in your results.',
-          practicePrompt: typeof followUp.practicePrompt === 'string'
-            ? followUp.practicePrompt
-            : `Review ${suggestedTopic} before your next assignment.`,
+          reason: typeof followUp?.reason === 'string'
+            ? followUp.reason
+            : 'Review the topics identified in your practice feedback.',
+          practicePrompt: typeof focus?.topic === 'string' ? `/tutor Teach ${suggestedTopic} from the basics, then give me practice.` : `/exam Generate diagnostic practice questions for ${suggestedTopic}.`,
         },
         aiGenerated: true,
         official: false,
-        status: typeof result.status === 'string' ? result.status : undefined,
-        learningAnalysisStatus: typeof result.learningAnalysisStatus === 'string'
-          ? result.learningAnalysisStatus
-          : undefined,
       };
     }
 
@@ -1630,7 +1676,7 @@ export class ApiClient {
       return {
         questionId: q.id,
         questionText: q.questionText,
-        selectedOption: typeof selected === 'number' ? selected : -1,
+        selectedOption: selected !== undefined ? selected : -1,
         correctOption: correctOption ?? -1,
         isCorrect,
         explanation: q.explanation
@@ -1713,6 +1759,65 @@ export class ApiClient {
     return stored ? JSON.parse(stored) : INITIAL_RECOMMENDATIONS;
   }
 
+  public getAssignmentCatalog() {
+    return this.requestAgent<AssignmentSubject[]>('/agents/assignments/catalog');
+  }
+
+  public getLearningAnalysis() {
+    return this.requestAgent<import('../types/learningAnalysis').LearningAnalysis>('/agents/learning-analysis');
+  }
+
+  public getPracticeSummary() {
+    return this.requestAgent<{
+      revision: string; status: string; pendingEvidence: boolean;
+      performance: import('../types/learningAnalysis').Performance | null;
+    }>('/agents/learning-analysis?compact=true');
+  }
+
+  public getLearningHistory(filters: URLSearchParams) {
+    return this.requestAgent<{ items: AssignmentSummary[]; nextBefore: number | null }>(
+      `/agents/learning-analysis/history?${filters}`,
+    );
+  }
+
+  public getIndividualLearningAnalysis(id: string) {
+    return this.requestAgent<import('../types/learningAnalysis').IndividualAnalysis>(
+      `/agents/learning-analysis/${encodeURIComponent(id)}`,
+    );
+  }
+
+  public retryLearningAnalysis() {
+    return this.requestAgent<{ status: string }>('/agents/learning-analysis/retry', { method: 'POST' });
+  }
+
+  public getAssignmentHistory() {
+    return this.requestAgent<AssignmentSummary[]>('/agents/assignments');
+  }
+
+  public getSecureAssignment(id: string) {
+    return this.requestAgent<AssignmentDetail>(`/agents/assignments/${encodeURIComponent(id)}`);
+  }
+
+  public generateSecureAssignment(input: NewAssignmentRequest) {
+    return this.requestAgent<AssignmentDetail>('/agents/assignments', {
+      method: 'POST', body: JSON.stringify(input),
+    });
+  }
+
+  public saveSecureAssignment(id: string, responses: AssignmentAnswers, revision: number, submit = false) {
+    return this.requestAgent<AssignmentDetail>(`/agents/assignments/${encodeURIComponent(id)}/${submit ? 'submit' : 'draft'}`, {
+      method: submit ? 'POST' : 'PUT', body: JSON.stringify({ responses, revision }),
+    });
+  }
+
+  public retryAssignmentPublication(id: string) {
+    return this.requestAgent<AssignmentDetail>(`/agents/assignments/${encodeURIComponent(id)}/publish`, { method: 'POST' });
+  }
+
+  public acknowledgeAssignmentResult(id: string) {
+    return this.requestAgent<AssignmentDetail>(`/agents/assignments/${encodeURIComponent(id)}/ack`, { method: 'POST' });
+  }
+
   public async getAgentInsights(courseId?: string): Promise<AgentWorkflowResult> {
     const query = courseId ? `?course_id=${encodeURIComponent(courseId)}` : '';
     return this.requestAgent<AgentWorkflowResult>(`/agents/insights${query}`);
@@ -1721,6 +1826,30 @@ export class ApiClient {
   public async getAgentRecommendations(courseId?: string): Promise<AgentWorkflowResult> {
     const query = courseId ? `?course_id=${encodeURIComponent(courseId)}` : '';
     return this.requestAgent<AgentWorkflowResult>(`/agents/recommendations${query}`);
+  }
+
+  public async getKnowledgeGraph(courseId: string): Promise<{
+    courseId: string;
+    courseTitle: string;
+    concepts: Array<{ id: string; title: string; source: string }>;
+    relationships: Array<{ from: string; to: string; relation: string; source: string }>;
+    persistence?: Record<string, unknown>;
+  }> {
+    const workflow = await this.requestAgent<AgentWorkflowResult>('/agents/execute', {
+      method: 'POST',
+      body: JSON.stringify({ task_type: 'knowledge_graph', course_id: courseId }),
+    });
+    const data = workflow.data;
+    if (!data || !Array.isArray(data.concepts) || !Array.isArray(data.relationships)) {
+      throw new ApiError(502, 'The Knowledge Graph returned an invalid response.');
+    }
+    return data as unknown as {
+      courseId: string;
+      courseTitle: string;
+      concepts: Array<{ id: string; title: string; source: string }>;
+      relationships: Array<{ from: string; to: string; relation: string; source: string }>;
+      persistence?: Record<string, unknown>;
+    };
   }
 
   public async getPersonalizedLearning(courseId?: string): Promise<AgentWorkflowResult> {
@@ -1733,8 +1862,7 @@ export class ApiClient {
   public async generatePracticeAssessment(input: {
     courseId: string;
     courseCode?: string;
-    topic?: string;
-    topics?: string[];
+    topic: string;
     difficulty: Assessment['difficulty'];
     learningObjectives?: string[];
     questionCount?: number;
@@ -1744,7 +1872,6 @@ export class ApiClient {
       body: JSON.stringify({
         course_id: input.courseId,
         topic: input.topic,
-        topics: input.topics || [],
         difficulty: input.difficulty,
         learning_objectives: input.learningObjectives || [],
         question_count: input.questionCount || 5,
@@ -1776,6 +1903,7 @@ export class ApiClient {
         topicTag: question.topic,
       })),
     };
+    this.generatedPracticeAssessments.set(assessment.id, assessment);
     return {
       ...data,
       courseCode: assessment.courseCode,
@@ -1787,41 +1915,14 @@ export class ApiClient {
   public async submitPracticeAssessment(
     assessmentId: string,
     answers: Record<string, number | string>,
-    timeSpentSeconds = 0,
   ): Promise<AgentWorkflowResult> {
     return this.requestAgent<AgentWorkflowResult>(
       `/agents/assessments/${encodeURIComponent(assessmentId)}/submit`,
       {
         method: 'POST',
-        body: JSON.stringify({ answers, timeSpentSeconds }),
+        body: JSON.stringify({ answers }),
       },
     );
-  }
-
-  public async startPracticeAssessment(assessmentId: string): Promise<void> {
-    await this.requestAgent<{ assessmentId: string; status: string }>(
-      `/agents/assessments/${encodeURIComponent(assessmentId)}/start`,
-      { method: 'POST' },
-    );
-  }
-
-  public async getLearningAssignmentHistory(): Promise<LearningAssignmentHistory> {
-    return this.requestAgent<LearningAssignmentHistory>('/agents/learning/assignments');
-  }
-
-  public async getLearningAssignmentDetail(assessmentId: string): Promise<LearningAssignmentDetail> {
-    return this.requestAgent<LearningAssignmentDetail>(
-      `/agents/learning/assignments/${encodeURIComponent(assessmentId)}`,
-    );
-  }
-
-  public async retryLearningAssignmentAnalysis(assessmentId: string): Promise<{
-    status: string;
-    message?: string;
-  }> {
-    return this.requestAgent(`/agents/learning/assignments/${encodeURIComponent(assessmentId)}/retry-analysis`, {
-      method: 'POST',
-    });
   }
 
   // --- 7. LEARNING PATH (`GET /learning-path` or `GET /courses/{id}/learning-path`) ---
@@ -1954,7 +2055,7 @@ export class ApiClient {
       throw new ApiError(502, 'The AI service returned an incomplete tutor response.');
     }
     const citations = Array.isArray(payload.citations)
-      ? payload.citations.flatMap((citation) => {
+      ? payload.citations.flatMap<import('../types').SourceCitation>((citation) => {
         if (!citation || typeof citation !== 'object') return [];
         const source = citation as Record<string, unknown>;
         if (
@@ -1965,6 +2066,8 @@ export class ApiClient {
         return [{
           documentId: source.document_id,
           sourceChunkId: typeof source.source_chunk_id === 'string' ? source.source_chunk_id : undefined,
+          ...(source.retrieval_mode === 'lexical' || source.retrieval_mode === 'semantic'
+            ? { retrievalMode: source.retrieval_mode } : {}),
           documentTitle: source.document_title,
           pageNumber: typeof source.page_number === 'number' ? source.page_number : undefined,
           chunkIndex: typeof source.chunk_index === 'number' ? source.chunk_index : undefined,
@@ -1974,14 +2077,14 @@ export class ApiClient {
       })
       : [];
     const agentSteps = Array.isArray(payload.agent_steps)
-      ? payload.agent_steps.slice(0, 6).map((step, index) => {
+      ? payload.agent_steps.map((step, index) => {
         const item = step as Record<string, unknown>;
         return {
-          layerNumber: ([1, 2, 3, 4, 5, 6] as const)[index] as AgentLayerStep['layerNumber'],
+          layerNumber: index + 1,
           layerName: typeof item.name === 'string' ? item.name : 'Agent',
           description: typeof item.description === 'string' ? item.description : '',
           durationMs: typeof item.duration_ms === 'number' ? item.duration_ms : 0,
-          status: 'completed' as const,
+          status: item.status === 'failed' ? 'failed' as const : 'completed' as const,
         };
       })
       : undefined;
@@ -2194,14 +2297,14 @@ export class ApiClient {
 
   public async generateAiStudyPlan(preferences: {
     examFocusCourseId?: string;
-    dailyTargetHours: number;
-  }): Promise<StudyPlannerSession[]> {
-    const res = await this.request<StudyPlannerSession[]>('/planner/optimize', {
+    dailyTargetHours?: number;
+  }) {
+    const res = await this.request<Array<{ courseId: string; topic: string; estimatedMinutes: number; action: 'tutor' | 'practice'; reason: string }>>('/planner/optimize', {
       method: 'POST',
       body: JSON.stringify(preferences)
     });
     if (res.isLive && res.data) return res.data;
-    throw res.error ?? new ApiError(503, 'AI study planning is unavailable because no AI provider is configured.');
+    throw res.error ?? new ApiError(503, 'Study recommendations could not be loaded.');
   }
 
   // --- 13. FACULTY AI ASSESSMENT SYNTHESIZER ---

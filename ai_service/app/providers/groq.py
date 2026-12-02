@@ -116,7 +116,7 @@ class GroqProvider:
                 output_tokens=usage.completion_tokens if usage else 0,
                 model=completion.model or self.model,
             )
-        except (IndexError, TypeError, ValueError) as error:
+        except (AttributeError, IndexError, TypeError, ValueError) as error:
             raise ProviderError("Groq provider returned an invalid response.") from error
 
     async def health_check(self) -> bool:

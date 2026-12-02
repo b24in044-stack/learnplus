@@ -123,11 +123,25 @@ describe('role-based hash routing', () => {
   });
 
   it.each([
-    ['root URL', ''],
-    ['student dashboard URL', '#dashboard'],
-  ])('routes an instructor from the %s to the faculty dashboard', async (_label, hash) => {
+    ['student', 'dashboard', 'student-dashboard'],
+    ['instructor', 'instructor', 'faculty-dashboard'],
+    ['admin', 'admin', 'admin-dashboard'],
+  ])('routes %s to its role dashboard from the root URL', async (role, expectedHash, dashboard) => {
+    authState.role = role;
+    window.history.replaceState(null, '', '/');
+
+    render(<App />);
+
+    expect(await screen.findByTestId(dashboard)).toBeTruthy();
+    await waitForHash(expectedHash);
+    expect(screen.queryByTestId('student-dashboard')).toBe(
+      role === 'student' ? screen.getByTestId('student-dashboard') : null
+    );
+  });
+
+  it('redirects an instructor away from a stale student dashboard link', async () => {
     authState.role = 'instructor';
-    window.history.replaceState(null, '', `/${hash}`);
+    window.history.replaceState(null, '', '/#dashboard');
 
     render(<App />);
 

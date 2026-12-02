@@ -1,40 +1,35 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import {
-  AlertCircle,
-  CalendarCheck,
-  CheckCircle2,
-  Download,
-  FileUp,
-  Save,
-  Search,
-} from 'lucide-react';
+import { AlertCircle, CalendarCheck, CheckCircle2, Download } from 'lucide-react';
 import { api } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import { Course } from '../../types';
 import { Card } from '../ui/Card';
 import { Button } from '../ui/Button';
 
-interface AttendanceWorkspaceProps { courses: Course[]; }
-type AttendanceStatus = '' | 'present' | 'absent' | 'late' | 'excused';
-type RosterStudent = {
+type AttendanceStatus = 'present' | 'absent' | 'late' | 'excused' | '';
+type AttendanceStudent = {
   student_id: string;
-  studentCode: string;
-  studentName: string;
-  email: string;
+  profiles?: { id: string; email: string; full_name?: string; roll_number?: string };
 };
-type AttendancePreview = Awaited<ReturnType<typeof api.previewAttendanceUpload>>;
+type AttendanceReportRow = Awaited<ReturnType<typeof api.getAttendanceReport>>[number];
 
-const statusLabels: Record<Exclude<AttendanceStatus, ''>, string> = {
-  present: 'Present',
-  absent: 'Absent',
-  late: 'Late',
-  excused: 'Excused',
-};
+interface AttendanceWorkspaceProps { courses: Course[]; }
 
-const escapeCsv = (value: string | number) => {
-  const text = String(value);
-  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-};
+function downloadCsv(filename: string, rows: string[][]) {
+  const content = rows.map((row) => row.map((value) => `"${value.replaceAll('"', '""')}"`).join(',')).join('\r\n');
+  const url = URL.createObjectURL(new Blob([content], { type: 'text/csv;charset=utf-8' }));
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
+function requiredAttendanceClasses(attended: number, total: number, minimum: number) {
+  if (total === 0 || attended / total * 100 >= minimum) return 0;
+  if (minimum === 100) return null;
+  return Math.ceil((minimum * total - 100 * attended) / (100 - minimum));
+}
 
 export const AttendanceWorkspace: React.FC<AttendanceWorkspaceProps> = ({ courses }) => {
   const { role } = useAuth();
@@ -44,22 +39,19 @@ export const AttendanceWorkspace: React.FC<AttendanceWorkspaceProps> = ({ course
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
   const [sessionTitle, setSessionTitle] = useState('Lecture');
   const [sessionId, setSessionId] = useState('');
-  const [historyCourseId, setHistoryCourseId] = useState('');
-  const [roster, setRoster] = useState<RosterStudent[]>([]);
+  const [roster, setRoster] = useState<AttendanceStudent[]>([]);
   const [statuses, setStatuses] = useState<Record<string, AttendanceStatus>>({});
   const [originalStatuses, setOriginalStatuses] = useState<Record<string, AttendanceStatus>>({});
   const [correctionReason, setCorrectionReason] = useState('');
-  const [corrections, setCorrections] = useState<Array<Record<string, unknown>>>([]);
-  const [preview, setPreview] = useState<AttendancePreview | null>(null);
-  const [search, setSearch] = useState('');
+  const [courseUnits, setCourseUnits] = useState<Awaited<ReturnType<typeof api.getCourseAcademicFoundation>>['units']>([]);
+  const [selectedCourseUnitIds, setSelectedCourseUnitIds] = useState<string[]>([]);
+  const [minimumAttendance, setMinimumAttendance] = useState('');
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
   const [attendanceBranches, setAttendanceBranches] = useState<Awaited<ReturnType<typeof api.getAttendanceBranches>>>([]);
-  const [activity, setActivity] = useState<Awaited<ReturnType<typeof api.getAttendanceActivity>>>([]);
   const [filterBranchId, setFilterBranchId] = useState('');
-  const [filterSemesterId, setFilterSemesterId] = useState('');
-  const [filterCourseId, setFilterCourseId] = useState('');
   const [filterFrom, setFilterFrom] = useState('');
   const [filterTo, setFilterTo] = useState('');
   const [report, setReport] = useState<Awaited<ReturnType<typeof api.getAttendanceReport>>>([]);
@@ -68,233 +60,174 @@ export const AttendanceWorkspace: React.FC<AttendanceWorkspaceProps> = ({ course
     setError('');
     try {
       if (role === 'admin') {
-        const [branches, nextReport, nextActivity] = await Promise.all([
+        const [branches, nextReport, policy] = await Promise.all([
           api.getAttendanceBranches(),
           api.getAttendanceReport({
             branchId: filterBranchId || undefined,
-            semesterId: filterSemesterId || undefined,
-            courseId: filterCourseId || undefined,
             from: filterFrom || undefined,
             to: filterTo || undefined,
           }),
-          api.getAttendanceActivity({
-            branchId: filterBranchId || undefined,
-            semesterId: filterSemesterId || undefined,
-            courseId: filterCourseId || undefined,
-            from: filterFrom || undefined,
-            to: filterTo || undefined,
-          }),
+          api.getAttendancePolicy(),
         ]);
         setAttendanceBranches(branches);
         setReport(nextReport);
-        setActivity(nextActivity);
+        setMinimumAttendance(policy.minimumPercentage == null ? '' : String(policy.minimumPercentage));
         setSummary([]);
         setSessions([]);
         return;
       }
-      if (role === 'student') {
-        const [nextSummary, nextSessions] = await Promise.all([
-          api.getAttendanceSummary({ from: filterFrom || undefined, to: filterTo || undefined }),
-          api.getAttendance(),
-        ]);
-        setSummary(nextSummary);
-        setSessions(nextSessions);
-        return;
-      }
-      setSessions(await api.getAttendance());
+      const filters = { courseId: role === 'instructor' ? courseId || undefined : undefined, from: filterFrom || undefined, to: filterTo || undefined };
+      const [nextSummary, nextSessions, nextReport] = await Promise.all([
+        api.getAttendanceSummary(filters),
+        api.getAttendance(),
+        role === 'instructor' && courseId
+          ? api.getAttendanceReport({ ...filters, courseId })
+          : Promise.resolve([] as AttendanceReportRow[]),
+      ]);
+      setSummary(nextSummary);
+      setSessions(nextSessions);
+      if (role === 'instructor') setReport(nextReport);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Attendance could not be loaded.');
     }
   };
-
-  useEffect(() => { void load(); }, [role, filterBranchId, filterSemesterId, filterCourseId, filterFrom, filterTo]);
-  useEffect(() => {
-    if (!courseId && courses[0]?.id) setCourseId(courses[0].id);
-  }, [courseId, courses]);
-
-  const visibleRoster = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    return roster.filter((student) => !query
-      || student.studentName.toLowerCase().includes(query)
-      || student.studentCode.toLowerCase().includes(query)
-      || student.email.toLowerCase().includes(query));
-  }, [roster, search]);
-  const statusCounts = useMemo(() => roster.reduce((counts, student) => {
-    const status = statuses[student.student_id];
-    if (status) counts[status] += 1;
-    else counts.unmarked += 1;
-    return counts;
-  }, { present: 0, absent: 0, late: 0, excused: 0, unmarked: 0 }), [roster, statuses]);
+  useEffect(() => { void load(); }, [role, courseId, filterBranchId, filterFrom, filterTo]);
 
   const loadRoster = async () => {
-    if (!courseId) return;
+    if (!courseId) {
+      setError('Select an authorized course first.');
+      return;
+    }
     setBusy(true);
     setError('');
     setMessage('');
     try {
-      const nextRoster = await api.getAttendanceRoster(courseId);
+      const [nextRoster, foundation] = await Promise.all([
+        api.getAttendanceRoster(courseId),
+        api.getCourseAcademicFoundation(courseId),
+      ]);
+      if (!nextRoster.length) {
+        setRoster([]);
+        setStatuses({});
+        setSessionId('');
+        setError('This course has no active enrolled students.');
+        return;
+      }
+      setSessionId('');
       setRoster(nextRoster);
+      setCourseUnits(foundation.units);
+      setSelectedCourseUnitIds([]);
       setStatuses(Object.fromEntries(nextRoster.map((student) => [student.student_id, ''])));
       setOriginalStatuses({});
-      setSessionId('');
-      setCorrections([]);
       setCorrectionReason('');
-      setPreview(null);
-      setMessage(`${nextRoster.length} enrolled students loaded. Select a status for each student or preview an upload.`);
+      setMessage(`${nextRoster.length} enrolled students loaded. Mark every student before submitting.`);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'The course roster could not be loaded.');
+      setError(reason instanceof Error ? reason.message : 'The enrolled roster could not be loaded.');
     } finally {
       setBusy(false);
     }
   };
 
-  const previewUpload = async (file?: File) => {
-    if (!file || !courseId) return;
+  const editSession = async (id: string) => {
     setBusy(true);
     setError('');
     setMessage('');
     try {
-      const result = await api.previewAttendanceUpload(courseId, file);
-      setPreview(result);
-      setStatuses((current) => {
-        const next = { ...current };
-        result.validRecords.forEach(({ studentId, status }) => {
-          next[studentId] = status as AttendanceStatus;
-        });
-        return next;
-      });
-      setMessage(`Preview ready: ${result.validCount} valid rows, ${result.invalidCount} rows need review.`);
-    } catch (reason) {
-      setPreview(null);
-      setError(reason instanceof Error ? reason.message : 'The attendance file could not be previewed.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const openSession = async (session: Record<string, unknown>) => {
-    const id = String(session.id || '');
-    if (!id) return;
-    setBusy(true);
-    setError('');
-    try {
-      const details = await api.getAttendanceSession(id);
-      const nextCourseId = String(details.session.course_id || '');
-      const saved = new Map(details.records.map((record) => [record.student_id, record.status as AttendanceStatus]));
-      const nextRoster = details.records.map((record) => ({
+      const { session, records, topics } = await api.getAttendanceSession(id);
+      const loadedCourseId = String(session.course_id);
+      const foundation = await api.getCourseAcademicFoundation(loadedCourseId);
+      const nextRoster = records.map((record) => ({
         student_id: record.student_id,
-        studentCode: record.studentCode || '',
-        studentName: record.studentName || '',
-        email: record.email || '',
+        profiles: record.profiles,
       }));
-      const savedStatuses = Object.fromEntries(details.records.map((record) => [
-        record.student_id,
-        record.status as AttendanceStatus,
-      ]));
-      setCourseId(nextCourseId);
-      setDate(String(details.session.session_date || ''));
-      setSessionTitle(String(details.session.title || 'Lecture'));
+      const recordStatuses = Object.fromEntries(records.map((record) => [record.student_id, record.status as AttendanceStatus]));
+      setCourseId(loadedCourseId);
+      setDate(String(session.session_date));
+      setSessionTitle(String(session.title));
       setSessionId(id);
       setRoster(nextRoster);
-      setStatuses(Object.fromEntries(nextRoster.map((student) => [student.student_id, saved.get(student.student_id) || ''])));
-      setOriginalStatuses(savedStatuses);
-      setCorrections(details.corrections);
+      setCourseUnits(foundation.units);
+      setSelectedCourseUnitIds(topics.map((topic) => topic.course_unit_id));
+      setStatuses(recordStatuses);
+      setOriginalStatuses(recordStatuses);
       setCorrectionReason('');
-      setPreview(null);
-      setMessage('Attendance session loaded for review or correction.');
+      setMessage('Review the existing marks. A reason is required if any status changes.');
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'The attendance session could not be loaded.');
+      setError(reason instanceof Error ? reason.message : 'The attendance session could not be opened.');
     } finally {
       setBusy(false);
     }
   };
 
   const save = async () => {
-    setError('');
-    setMessage('');
+    if (!roster.length) return;
     const records = roster.map((student) => ({
       studentId: student.student_id,
       status: statuses[student.student_id] || '',
     }));
     if (records.some((record) => !record.status)) {
-      setError('Select a valid attendance status for every enrolled student before saving.');
+      setError('Mark every enrolled student present, absent, late, or excused before submitting.');
       return;
     }
-    const hasChanges = records.some((record) => originalStatuses[record.studentId] !== record.status);
-    if (sessionId && hasChanges && !correctionReason.trim()) {
-      setError('Enter a reason for saving corrections to this attendance session.');
+    const changed = sessionId && records.some((record) => originalStatuses[record.studentId] !== record.status);
+    if (changed && !correctionReason.trim()) {
+      setError('Enter a correction reason before changing submitted attendance.');
       return;
     }
     setBusy(true);
+    setError('');
+    setMessage('');
     try {
       if (sessionId) {
-        await api.saveAttendance(sessionId, records, correctionReason.trim());
-        setOriginalStatuses(Object.fromEntries(records.map((record) => [record.studentId, record.status as AttendanceStatus])));
-        setMessage(hasChanges
-          ? 'Attendance corrections saved and added to the audit history.'
-          : 'No attendance changes were needed.');
+        await api.saveAttendance(sessionId, records, correctionReason);
+        await api.setAttendanceSessionTopics(sessionId, selectedCourseUnitIds);
+        setMessage('Attendance correction saved and audited.');
       } else {
         const created = await api.createAttendanceSession(courseId, date, sessionTitle, records);
-        const savedSession = created.session as Record<string, unknown>;
-        setSessionId(String(savedSession.id || ''));
-        setOriginalStatuses(Object.fromEntries(records.map((record) => [record.studentId, record.status as AttendanceStatus])));
-        setMessage('Attendance session and all student records saved successfully.');
+        const createdSessionId = String(created.session.id || '');
+        if (!createdSessionId) throw new Error('The saved attendance session did not return an ID.');
+        setSessionId(createdSessionId);
+        await api.setAttendanceSessionTopics(createdSessionId, selectedCourseUnitIds);
+        setOriginalStatuses(statuses);
+        setMessage('Attendance submitted for the complete enrolled roster.');
       }
-      setPreview(null);
-      setCorrectionReason('');
       await load();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Attendance could not be saved.');
+      setError(reason instanceof Error ? reason.message : 'Attendance could not be submitted.');
     } finally {
       setBusy(false);
     }
   };
 
-  const downloadReport = () => {
-    const rows = [
-      ['Date', 'Course ID', 'Student ID', 'Sessions', 'Present', 'Absent', 'Late', 'Excused', 'Attendance %'],
-      ...report.map((item) => [
-        item.date,
-        item.courseId,
-        item.studentId,
-        item.total,
-        item.present,
-        item.absent,
-        item.late,
-        item.excused,
-        item.percentage,
-      ]),
-    ];
-    const blob = new Blob([`${rows.map((row) => row.map(escapeCsv).join(',')).join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = 'attendance-report.csv';
-    anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const saveMinimumAttendance = async () => {
+    const value = Number(minimumAttendance);
+    if (!Number.isFinite(value) || value <= 0 || value > 100) {
+      setError('Enter an attendance minimum from 0.01 to 100 percent.');
+      return;
+    }
+    setSavingPolicy(true);
+    setError('');
+    setMessage('');
+    try {
+      await api.setAttendancePolicy(value);
+      setMessage(`Institutional attendance minimum set to ${value}%.`);
+      await load();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Attendance requirement could not be saved.');
+    } finally {
+      setSavingPolicy(false);
+    }
   };
 
-  const downloadPreviewErrors = () => {
-    if (!preview) return;
-    const errors = preview.rows.filter((row) => row.issues.length > 0);
-    const rows = [
-      ['Source Row', 'Student ID', 'Student Name', 'Attendance Status', 'Validation Issues'],
-      ...errors.map((row) => [
-        row.rowNumber ?? '',
-        row.studentCode || row.studentId || '',
-        row.studentName,
-        row.status,
-        row.issues.join('; '),
-      ]),
-    ];
-    const blob = new Blob([`${rows.map((row) => row.map(escapeCsv).join(',')).join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = 'attendance-upload-errors.csv';
-    anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
+  const overall = useMemo(() => {
+    const total = summary.reduce((value, item) => value + item.total, 0);
+    const attended = summary.reduce((value, item) => value + item.present + item.late + item.excused, 0);
+    return { total, attended, percentage: total ? Math.round((attended / total) * 100) : 0 };
+  }, [summary]);
+  const overallMinimum = summary[0]?.minimumPercentage ?? null;
+  const overallClassesNeeded = overallMinimum == null
+    ? null
+    : requiredAttendanceClasses(overall.attended, overall.total, overallMinimum);
 
   const classReports = attendanceBranches
     .filter((branch) => !filterBranchId || branch.id === filterBranchId)
@@ -314,91 +247,65 @@ export const AttendanceWorkspace: React.FC<AttendanceWorkspaceProps> = ({ course
       };
     });
 
+  const exportReport = () => {
+    downloadCsv('attendance-report.csv', [
+      ['Course ID', 'Roll number', 'Student', 'Sessions', 'Present', 'Absent', 'Late', 'Excused', 'Percentage'],
+      ...report.map((item) => [
+        item.courseId, item.rollNumber, item.studentName, String(item.total), String(item.present),
+        String(item.absent), String(item.late), String(item.excused), String(item.percentage),
+      ]),
+    ]);
+  };
+
   if (role === 'student') {
-    const filteredStudentSessions = sessions.filter((record) => {
-      const session = record.attendance_sessions as Record<string, unknown> | undefined;
-      const sessionDate = String(session?.session_date || '');
-      return (!filterFrom || sessionDate >= filterFrom) && (!filterTo || sessionDate <= filterTo);
-    });
-    return <div className="mx-auto max-w-5xl space-y-5 p-4 sm:p-6 md:p-8">
+    return <div className="p-6 md:p-8 max-w-5xl mx-auto space-y-5">
       <header><p className="text-xs font-semibold uppercase tracking-wide text-indigo-700">Student attendance</p><h1 className="mt-1 text-xl font-bold text-slate-900">Your attendance</h1></header>
       {error && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{error}</p>}
-      <Card className="flex flex-wrap items-end gap-3 p-4"><label className="text-xs font-medium text-slate-600">From<input aria-label="Attendance from date" type="date" value={filterFrom} onChange={(event) => setFilterFrom(event.target.value)} className="mt-1 block rounded-lg border border-slate-300 px-3 py-2 text-sm" /></label><label className="text-xs font-medium text-slate-600">To<input aria-label="Attendance to date" type="date" value={filterTo} onChange={(event) => setFilterTo(event.target.value)} className="mt-1 block rounded-lg border border-slate-300 px-3 py-2 text-sm" /></label><Button type="button" variant="outline" onClick={() => { setFilterFrom(''); setFilterTo(''); }}>Clear date filter</Button></Card>
-      {!summary.length ? <Card className="p-6 text-sm text-slate-600">No attendance has been recorded yet.</Card> : <div className="grid gap-4 sm:grid-cols-2 md:grid-cols-3">{summary.map((item) => {
+      {summary.length > 0 && <Card className="p-5"><h2 className="font-semibold text-slate-900">Overall attendance</h2><p className="mt-2 text-3xl font-bold text-indigo-700">{overall.percentage}%</p><p className="mt-1 text-xs text-slate-500">{overall.total} course sessions recorded</p>{overallMinimum != null && <p className="mt-2 text-sm text-slate-700">Institutional minimum: {overallMinimum}%. {overall.percentage >= overallMinimum ? 'You meet the current minimum.' : overallClassesNeeded == null ? 'The minimum cannot be reached with future attendance alone.' : `Attend the next ${overallClassesNeeded} sessions to reach the minimum.`}</p>}</Card>}
+      {!summary.length ? <Card className="p-6 text-sm text-slate-600">No attendance has been recorded yet.</Card> : <div className="grid gap-4 md:grid-cols-3">{summary.map((item) => {
         const course = courses.find((candidate) => candidate.id === item.courseId);
-        return <Card key={item.courseId} className="p-5"><h2 className="font-semibold text-slate-900">{course?.code || item.courseId}</h2><p className="mt-2 text-3xl font-bold text-indigo-700">{item.percentage}%</p><p className="mt-1 text-xs text-slate-500">{item.present} present · {item.absent} absent · {item.total} recorded sessions</p></Card>;
+        return <Card key={item.courseId} className="p-5"><h2 className="font-semibold text-slate-900">{course?.code || item.courseId}</h2><p className="mt-2 text-3xl font-bold text-indigo-700">{item.percentage}%</p><p className="mt-1 text-xs text-slate-500">{item.present} present · {item.absent} absent · {item.total} sessions</p>{item.minimumPercentage != null && <p className="mt-2 text-sm text-slate-700">{item.percentage >= item.minimumPercentage ? `Meets ${item.minimumPercentage}% minimum.` : item.classesToReachMinimum == null ? 'Minimum cannot be reached through future attendance alone.' : `Attend the next ${item.classesToReachMinimum} sessions to reach ${item.minimumPercentage}%.`}</p>}</Card>;
       })}</div>}
-      <Card className="p-5"><h2 className="mb-3 font-semibold text-slate-900">Session history</h2>{!filteredStudentSessions.length ? <p className="text-sm text-slate-600">No attendance sessions recorded for these dates.</p> : <div className="space-y-2">{filteredStudentSessions.map((record) => {
+      <Card className="p-5"><h2 className="mb-3 font-semibold text-slate-900">Session history</h2>{!sessions.length ? <p className="text-sm text-slate-600">No attendance sessions recorded.</p> : <div className="space-y-2">{sessions.map((record) => {
         const session = record.attendance_sessions as Record<string, unknown> | undefined;
-        const course = courses.find((candidate) => candidate.id === String(session?.course_id || ''));
-        return <div key={String(record.id)} className="flex flex-wrap justify-between gap-2 border-b border-slate-100 py-2 text-sm"><span>{course?.code || String(session?.course_id || '')} · {String(session?.title || 'Session')} · {String(session?.session_date || '')}</span><strong className="capitalize">{String(record.status || '')}</strong></div>;
+        const courseIdForRecord = String(session?.course_id || '');
+        const course = courses.find((candidate) => candidate.id === courseIdForRecord);
+        const mappedTopics = session?.attendance_session_topics as Array<{ course_units?: { title?: string } }> | undefined;
+        const missedTopics = record.status === 'absent'
+          ? (mappedTopics || []).map((topic) => topic.course_units?.title).filter((title): title is string => Boolean(title))
+          : [];
+        return <div key={String(record.id)} className="border-b border-slate-100 py-2 text-sm"><div className="flex flex-wrap justify-between gap-2"><span>{course?.code || courseIdForRecord} · {String(session?.title || 'Session')} · {String(session?.session_date || '')}</span><strong className="capitalize">{String(record.status || '')}</strong></div>{missedTopics.length > 0 && <p className="mt-1 text-xs text-amber-800">Verified missed topics: {missedTopics.join(', ')}</p>}</div>;
       })}</div>}</Card>
     </div>;
   }
 
-  return <div className="mx-auto max-w-6xl space-y-5 p-4 sm:p-6 md:p-8">
+  return <div className="p-6 md:p-8 max-w-6xl mx-auto space-y-5">
     <header><p className="text-xs font-semibold uppercase tracking-wide text-indigo-700">{role === 'admin' ? 'Administrator reports' : 'Faculty workspace'}</p><h1 className="mt-1 text-xl font-bold text-slate-900">{role === 'admin' ? 'Class attendance reports' : 'Attendance management'}</h1></header>
     {error && <div role="alert" className="flex gap-2 rounded-lg bg-red-50 p-3 text-sm text-red-700"><AlertCircle size={16} />{error}</div>}
     {message && <div role="status" className="flex gap-2 rounded-lg bg-green-50 p-3 text-sm text-green-700"><CheckCircle2 size={16} />{message}</div>}
-
-    {role === 'admin' && <Card className="space-y-3 p-5">
-      <h2 className="font-semibold text-slate-900">Report filters</h2>
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
-        <select aria-label="Filter by branch" value={filterBranchId} onChange={(event) => setFilterBranchId(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm"><option value="">All branches</option>{attendanceBranches.map((branch) => <option key={branch.id} value={branch.id}>{branch.departmentCode ? `${branch.departmentCode} · ` : ''}{branch.code} · {branch.name}</option>)}</select>
-        <select aria-label="Filter by semester" value={filterSemesterId} onChange={(event) => setFilterSemesterId(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm"><option value="">All semesters</option>{Array.from(new Set(courses.map((course) => course.semesterId).filter((value): value is string => Boolean(value)))).map((semesterId) => <option key={semesterId} value={semesterId}>{semesterId}</option>)}</select>
-        <select aria-label="Filter by course" value={filterCourseId} onChange={(event) => setFilterCourseId(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm"><option value="">All courses</option>{courses.map((course) => <option key={course.id} value={course.id}>{course.code} · {course.title}</option>)}</select>
-        <input aria-label="From date" type="date" value={filterFrom} onChange={(event) => setFilterFrom(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-        <input aria-label="To date" type="date" value={filterTo} onChange={(event) => setFilterTo(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-        <div className="flex gap-2"><Button type="button" variant="outline" onClick={() => { setFilterBranchId(''); setFilterSemesterId(''); setFilterCourseId(''); setFilterFrom(''); setFilterTo(''); }}>Clear</Button><Button type="button" variant="outline" onClick={downloadReport} icon={<Download size={15} />}>CSV</Button></div>
+    {role === 'admin' && <><Card className="p-5"><h2 className="mb-3 font-semibold text-slate-900">Class attendance report</h2><div className="grid gap-3 md:grid-cols-4"><select aria-label="Filter by branch" value={filterBranchId} onChange={(event) => setFilterBranchId(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm"><option value="">All branches</option>{attendanceBranches.map((branch) => <option key={branch.id} value={branch.id}>{branch.departmentCode ? `${branch.departmentCode} · ` : ''}{branch.code} · {branch.name}</option>)}</select><input aria-label="From date" type="date" value={filterFrom} onChange={(event) => setFilterFrom(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" /><input aria-label="To date" type="date" value={filterTo} onChange={(event) => setFilterTo(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" /><Button type="button" variant="outline" onClick={() => { setFilterBranchId(''); setFilterFrom(''); setFilterTo(''); }}>Clear filters</Button></div></Card><Card className="p-5"><h2 className="mb-2 font-semibold text-slate-900">Minimum attendance requirement</h2><p className="mb-3 text-sm text-slate-600">Set the institution-wide attendance threshold used for student shortage calculations and low-attendance notices.</p><div className="flex max-w-md gap-3"><input aria-label="Minimum attendance percentage" type="number" min="0.01" max="100" step="0.01" value={minimumAttendance} onChange={(event) => setMinimumAttendance(event.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" /><Button type="button" disabled={savingPolicy} onClick={saveMinimumAttendance}>Save requirement</Button></div></Card></>}
+    {role === 'instructor' && <Card className="p-5 space-y-4">
+      <h2 className="font-semibold text-slate-900">{sessionId ? 'Correct submitted attendance' : 'Take course attendance'}</h2>
+      <div className="grid gap-3 md:grid-cols-4">
+        <select aria-label="Attendance course" value={courseId} onChange={(event) => { setCourseId(event.target.value); setRoster([]); setSessionId(''); }} className="rounded-lg border border-slate-300 px-3 py-2 text-sm"><option value="">Select course</option>{courses.map((course) => <option key={course.id} value={course.id}>{course.code} — {course.title}</option>)}</select>
+        <input aria-label="Attendance date" type="date" value={date} disabled={Boolean(sessionId)} onChange={(event) => setDate(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+        <input aria-label="Lecture session title" value={sessionTitle} disabled={Boolean(sessionId)} onChange={(event) => setSessionTitle(event.target.value)} maxLength={200} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+        <Button type="button" disabled={busy || !courseId} onClick={loadRoster} icon={<CalendarCheck size={15} />}>Load enrolled roster</Button>
       </div>
+      {roster.length > 0 && <div className="space-y-3">
+        <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" onClick={() => setStatuses(Object.fromEntries(roster.map((student) => [student.student_id, 'present'])))}>Mark all present</Button><Button type="button" variant="outline" onClick={() => setStatuses(Object.fromEntries(roster.map((student) => [student.student_id, 'absent'])))}>Mark all absent</Button></div>
+        <h3 className="text-sm font-semibold">Complete enrolled roster ({roster.length})</h3>
+        <div className="max-h-[28rem] overflow-auto">
+          {roster.map((student) => <div key={student.student_id} className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 py-2 text-sm"><span><strong>{student.profiles?.roll_number || 'No roll number'}</strong> · {student.profiles?.full_name || student.profiles?.email || student.student_id}</span><select aria-label={`Attendance for ${student.profiles?.roll_number || student.student_id}`} value={statuses[student.student_id] || ''} onChange={(event) => setStatuses((current) => ({ ...current, [student.student_id]: event.target.value as AttendanceStatus }))} className="rounded border border-slate-300 px-2 py-1"><option value="">Select status</option><option value="present">Present</option><option value="absent">Absent</option><option value="late">Late</option><option value="excused">Excused</option></select></div>)}
+        </div>
+        <fieldset className="space-y-2 rounded-lg border border-slate-200 p-3"><legend className="px-1 text-sm font-semibold">Verified topics covered in this lecture</legend><p className="text-xs text-slate-600">Only faculty-confirmed course units appear as missed-topic evidence. Attendance does not establish mastery.</p>{!courseUnits.length ? <p className="text-sm text-slate-600">No course units are configured.</p> : courseUnits.map((unit) => <label key={unit.id} className="flex items-start gap-2 text-sm"><input type="checkbox" checked={selectedCourseUnitIds.includes(unit.id)} onChange={(event) => setSelectedCourseUnitIds((current) => event.target.checked ? [...current, unit.id] : current.filter((id) => id !== unit.id))} /><span>Unit {unit.unit_number}: {unit.title}</span></label>)}</fieldset>
+        {sessionId && <label className="block text-sm">Correction reason<input aria-label="Correction reason" value={correctionReason} onChange={(event) => setCorrectionReason(event.target.value)} maxLength={500} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2" /></label>}
+        <div className="flex flex-wrap gap-2"><Button type="button" disabled={busy} onClick={save}>{sessionId ? 'Save audited correction' : 'Submit attendance'}</Button>{sessionId && <Button type="button" variant="outline" disabled={busy} onClick={() => { setSessionId(''); setRoster([]); setStatuses({}); setOriginalStatuses({}); setCorrectionReason(''); }}>Cancel correction</Button>}</div>
+      </div>}
     </Card>}
-
-    {role === 'instructor' && <Card className="space-y-4 p-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div><h2 className="font-semibold text-slate-900">{sessionId ? 'Review attendance session' : 'Record attendance'}</h2><p className="mt-1 text-xs text-slate-500">A valid status is required for every enrolled student. Supported uploads: CSV and XLSX.</p></div>
-        <div className="flex flex-wrap gap-2">
-          <Button type="button" variant="outline" disabled={!courseId || busy} onClick={() => void api.downloadAttendanceTemplate(courseId, 'csv').catch((reason) => setError(reason instanceof Error ? reason.message : 'Template download failed.'))} icon={<Download size={15} />}>CSV template</Button>
-          <Button type="button" variant="outline" disabled={!courseId || busy} onClick={() => void api.downloadAttendanceTemplate(courseId, 'xlsx').catch((reason) => setError(reason instanceof Error ? reason.message : 'Template download failed.'))} icon={<Download size={15} />}>XLSX template</Button>
-        </div>
-      </div>
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <select aria-label="Attendance course" value={courseId} disabled={Boolean(sessionId)} onChange={(event) => { setCourseId(event.target.value); setRoster([]); setStatuses({}); setPreview(null); }} className="rounded-lg border border-slate-300 px-3 py-2 text-sm"><option value="">Select course</option>{courses.map((course) => <option key={course.id} value={course.id}>{course.code} — {course.title}{course.semesterId ? ` · Semester ${course.semesterId}` : ''}</option>)}</select>
-        <input aria-label="Session date" type="date" value={date} disabled={Boolean(sessionId)} onChange={(event) => setDate(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-        <input aria-label="Session or period name" placeholder="Period / session (e.g. Period 1)" value={sessionTitle} disabled={Boolean(sessionId)} onChange={(event) => setSessionTitle(event.target.value)} maxLength={200} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-        <Button type="button" disabled={!courseId || busy || Boolean(sessionId)} onClick={() => void loadRoster()} icon={<CalendarCheck size={15} />}>Load enrolled roster</Button>
-      </div>
-      {roster.length > 0 && <>
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-slate-50 p-3 text-xs text-slate-600">
-          <span>{roster.length} students · {statusCounts.present} present · {statusCounts.absent} absent · {statusCounts.late} late · {statusCounts.excused} excused · {statusCounts.unmarked} unmarked</span>
-          <div className="flex flex-wrap gap-2">
-            {(['present', 'absent'] as const).map((status) => <Button key={status} type="button" variant="outline" onClick={() => setStatuses(Object.fromEntries(roster.map((student) => [student.student_id, status])))}>Mark all {status}</Button>)}
-            <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"><FileUp size={15} />Preview CSV/XLSX<input type="file" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" className="sr-only" disabled={busy} onChange={(event) => { void previewUpload(event.target.files?.[0]); event.currentTarget.value = ''; }} /></label>
-          </div>
-        </div>
-        {preview && <section aria-label="Upload preview" className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/60 p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-sm"><strong>Upload preview</strong><span>{preview.totalRows} file rows · {preview.validCount} valid · {preview.duplicateCount} duplicate · {preview.unknownCount} unknown · {preview.invalidCount} rows to review</span><Button type="button" variant="outline" onClick={downloadPreviewErrors} icon={<Download size={14} />}>Error report</Button></div>
-          <p className="text-xs text-slate-600">Valid uploaded statuses are applied to the roster. Resolve missing or invalid statuses below. Unknown and duplicate file rows are not saved.</p>
-          <div className="max-h-52 overflow-auto rounded border border-amber-100 bg-white"><table className="w-full min-w-[560px] text-left text-xs"><thead className="sticky top-0 bg-slate-50"><tr><th className="p-2">Row</th><th className="p-2">Student</th><th className="p-2">Status</th><th className="p-2">Issues</th></tr></thead><tbody>{preview.rows.map((row, index) => <tr key={`${row.rowNumber ?? 'missing'}-${row.studentId ?? index}`} className="border-t border-slate-100"><td className="p-2">{row.rowNumber ?? '—'}</td><td className="p-2">{row.studentName}{row.studentCode ? ` · ${row.studentCode}` : ''}</td><td className="p-2 capitalize">{row.status || '—'}</td><td className="p-2 text-red-700">{row.issues.join(' ') || 'OK'}</td></tr>)}</tbody></table></div>
-        </section>}
-        <div className="flex items-center gap-2"><Search size={16} className="text-slate-400" /><input aria-label="Search roster" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search students by name, ID, or email" className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm" /></div>
-        <div className="max-h-[28rem] space-y-1 overflow-auto rounded-lg border border-slate-100 px-3">
-          {visibleRoster.map((student) => <div key={student.student_id} className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 py-2 text-sm">
-            <span className="min-w-0"><span className="block font-medium text-slate-800">{student.studentName || student.studentCode || student.email || student.student_id}</span><span className="text-xs text-slate-500">{student.studentCode || student.email || student.student_id}</span></span>
-            <select aria-label={`Attendance status for ${student.studentName || student.student_id}`} value={statuses[student.student_id] || ''} onChange={(event) => setStatuses((current) => ({ ...current, [student.student_id]: event.target.value as AttendanceStatus }))} className="rounded border border-slate-300 px-2 py-1.5"><option value="">Select status</option>{Object.entries(statusLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>
-          </div>)}
-          {!visibleRoster.length && <p className="p-4 text-sm text-slate-500">No students match this search.</p>}
-        </div>
-        {sessionId && <div className="space-y-3"><label className="block text-sm font-medium text-slate-700">Correction reason<input value={correctionReason} maxLength={500} onChange={(event) => setCorrectionReason(event.target.value)} placeholder="Required when saving this existing session" className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" /></label>
-          {!!corrections.length && <details className="rounded-lg border border-slate-200 p-3"><summary className="cursor-pointer text-sm font-medium">Correction history ({corrections.length})</summary><div className="mt-2 space-y-2 text-xs text-slate-600">{corrections.map((item) => <p key={String(item.id)}>{String(item.created_at || '')} · {String(item.previous_status)} → {String(item.new_status)} · by {String(item.changed_by)} · {String(item.reason)}</p>)}</div></details>}
-        </div>}
-        <div className="flex flex-wrap gap-2"><Button type="button" disabled={busy} onClick={() => void save()} icon={<Save size={15} />}>{busy ? 'Saving…' : sessionId ? 'Save corrections' : 'Save attendance'}</Button>{sessionId && <Button type="button" variant="outline" onClick={() => { setSessionId(''); setCorrections([]); setCorrectionReason(''); setRoster([]); setStatuses({}); setOriginalStatuses({}); }}>New session</Button>}</div>
-      </>}
-    </Card>}
-
-    {role === 'instructor' && <Card className="space-y-3 p-5"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold text-slate-900">Session history</h2><select aria-label="Filter sessions by course" value={historyCourseId} onChange={(event) => setHistoryCourseId(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm"><option value="">All assigned courses</option>{courses.map((course) => <option key={course.id} value={course.id}>{course.code} · {course.title}</option>)}</select></div>{!sessions.length ? <p className="text-sm text-slate-600">No attendance sessions recorded.</p> : <div className="space-y-2">{sessions.filter((session) => !historyCourseId || session.course_id === historyCourseId).map((session) => <div key={String(session.id)} className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 py-2 text-sm"><span>{String(session.title)} · {String(session.session_date)} · {courses.find((course) => course.id === session.course_id)?.code || String(session.course_id)}</span><Button type="button" variant="outline" disabled={busy} onClick={() => void openSession(session)}>Review / correct</Button></div>)}</div>}</Card>}
-
-    {role === 'admin' && <Card className="p-5"><h2 className="mb-3 font-semibold text-slate-900">Faculty submission activity</h2>{!activity.length ? <p className="text-sm text-slate-600">No attendance sessions match the selected filters.</p> : <div className="overflow-x-auto"><table className="w-full min-w-[560px] text-left text-sm"><thead><tr className="border-b border-slate-200 text-xs uppercase text-slate-500"><th className="p-2">Course</th><th className="p-2">Faculty ID</th><th className="p-2">Sessions submitted</th><th className="p-2">Latest session</th><th className="p-2">Last submitted</th></tr></thead><tbody>{activity.map((item) => <tr key={`${item.courseId}-${item.facultyId}`} className="border-b border-slate-100"><td className="p-2">{courses.find((course) => course.id === item.courseId)?.code || item.courseId}</td><td className="p-2">{item.facultyId}</td><td className="p-2">{item.sessions}</td><td className="p-2">{item.latestSessionDate}</td><td className="p-2">{item.latestCreatedAt}</td></tr>)}</tbody></table></div>}</Card>}
-    {role === 'admin' && <Card className="space-y-4 p-5"><h2 className="font-semibold text-slate-900">Branch summaries</h2>{!classReports.length ? <p className="text-sm text-slate-600">No branches are available for this institution.</p> : <div className="grid gap-3 sm:grid-cols-2">{classReports.map((item) => <div key={item.id} className="rounded-lg border border-slate-200 p-4"><h3 className="font-medium text-slate-900">{item.departmentCode ? `${item.departmentCode} · ` : ''}{item.code} · {item.name}</h3><p className="mt-2 text-2xl font-bold text-indigo-700">{item.percentage}%</p><p className="mt-1 text-xs text-slate-600">{item.present} present · {item.absent} absent · {item.late} late · {item.excused} excused · {item.total} records</p></div>)}</div>}</Card>}
-    {role === 'admin' && <Card className="p-5"><h2 className="mb-3 font-semibold text-slate-900">Daily student attendance detail</h2>{!report.length ? <p className="text-sm text-slate-600">No attendance records match the selected filters.</p> : <div className="overflow-x-auto"><table className="w-full min-w-[700px] text-left text-sm"><thead><tr className="border-b border-slate-200 text-xs uppercase text-slate-500"><th className="p-2">Date</th><th className="p-2">Course</th><th className="p-2">Student ID</th><th className="p-2">Attendance</th><th className="p-2">Present</th><th className="p-2">Absent</th><th className="p-2">Late</th><th className="p-2">Excused</th></tr></thead><tbody>{report.map((item) => <tr key={`${item.courseId}-${item.studentId}-${item.date}`} className="border-b border-slate-100"><td className="p-2">{item.date}</td><td className="p-2">{courses.find((course) => course.id === item.courseId)?.code || item.courseId}</td><td className="p-2">{item.studentId}</td><td className="p-2">{item.percentage}%</td><td className="p-2">{item.present}</td><td className="p-2">{item.absent}</td><td className="p-2">{item.late}</td><td className="p-2">{item.excused}</td></tr>)}</tbody></table></div>}</Card>}
+    {role === 'instructor' && <Card className="p-5"><div className="mb-3 flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold text-slate-900">Course attendance report</h2><Button type="button" variant="outline" disabled={!report.length} onClick={exportReport} icon={<Download size={15} />}>Export CSV</Button></div>{!report.length ? <p className="text-sm text-slate-600">No attendance records for this course and date range.</p> : <div className="space-y-2">{report.map((item) => <div key={`${item.courseId}-${item.studentId}`} className="flex flex-wrap justify-between gap-2 border-b border-slate-100 py-2 text-sm"><span>{item.rollNumber || item.studentId} · {item.studentName}</span><span>{item.percentage}% · {item.present} present · {item.absent} absent · {item.late} late · {item.excused} excused</span></div>)}</div>}</Card>}
+    {role === 'instructor' && <Card className="p-5"><h2 className="mb-3 font-semibold text-slate-900">Session history</h2>{!sessions.length ? <p className="text-sm text-slate-600">No attendance sessions recorded.</p> : <div className="space-y-2">{sessions.map((session) => <div key={String(session.id)} className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 py-2 text-sm"><span>{String(session.title)} · {String(session.session_date)} · {courses.find((course) => course.id === String(session.course_id))?.code || String(session.course_id)}</span><Button type="button" variant="outline" disabled={busy} onClick={() => void editSession(String(session.id))}>Review / correct</Button></div>)}</div>}</Card>}
+    {role === 'admin' && <Card className="space-y-4 p-5"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold text-slate-900">Branch summaries</h2><Button type="button" variant="outline" disabled={!report.length} onClick={exportReport} icon={<Download size={15} />}>Export CSV</Button></div>{!classReports.length ? <p className="text-sm text-slate-600">No branches are available for this institution.</p> : <div className="grid gap-3 md:grid-cols-2">{classReports.map((item) => <div key={item.id} className="rounded-lg border border-slate-200 p-4"><h3 className="font-medium text-slate-900">{item.departmentCode ? `${item.departmentCode} · ` : ''}{item.code} · {item.name}</h3><p className="mt-2 text-2xl font-bold text-indigo-700">{item.percentage}%</p><p className="mt-1 text-xs text-slate-600">{item.present} present · {item.absent} absent · {item.late} late · {item.excused} excused · {item.total} records</p></div>)}</div>}</Card>}
+    {role === 'admin' && filterBranchId && <Card className="p-5"><h2 className="mb-3 font-semibold text-slate-900">Selected class report</h2>{!report.length ? <p className="text-sm text-slate-600">No attendance records match this class and date range.</p> : <div className="space-y-2">{report.map((item) => <div key={`${item.courseId}-${item.studentId}`} className="flex flex-wrap justify-between gap-2 border-b border-slate-100 py-2 text-sm"><span>{item.rollNumber || item.studentId} · {item.studentName}</span><span>{item.percentage}% · {item.present} present · {item.absent} absent · {item.late} late · {item.excused} excused</span></div>)}</div>}</Card>}
   </div>;
 };

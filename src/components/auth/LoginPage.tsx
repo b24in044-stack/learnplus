@@ -324,7 +324,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
             </Button>
           </form>
 
-          {!isDemoMode && activeRole !== 'admin' && (
+          {!isDemoMode && activeRole !== 'admin' && import.meta.env.VITE_PILOT_INVITE_ONLY !== 'true' && (
             <p className="text-center text-xs text-[#64748B]">
               New to Student Agent AI?{' '}
               <button type="button" onClick={onRegister} className="font-semibold text-[#4338CA] hover:underline">

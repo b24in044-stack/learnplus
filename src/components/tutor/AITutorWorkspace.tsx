@@ -475,6 +475,11 @@ export const AITutorWorkspace: React.FC<AITutorWorkspaceProps> = ({
         {/* Message Input Composer */}
         <div className="p-4 border-t border-[#E2E8F0] bg-white">
           <form onSubmit={handleSendMessage} className="max-w-3xl mx-auto space-y-2">
+            <div className="flex flex-wrap gap-2" aria-label="Choose an AI agent">
+              {['Tutor', 'Learning', 'Assignment', 'Exam', 'Performance'].map(agent => (
+                <button key={agent} type="button" disabled={isLoading} onClick={() => setInputText(previous => `/${agent.toLowerCase()} ${previous.replace(/^\/(tutor|learning|assignment|exam|performance)\s*/i, '')}`)} className="rounded-md border border-slate-200 px-2 py-1 text-xs text-indigo-700 hover:bg-indigo-50">{agent}</button>
+              ))}
+            </div>
             <div className="relative flex items-end bg-slate-50 border border-[#E2E8F0] rounded-xl focus-within:border-[#4338CA] focus-within:bg-white transition-colors p-2">
               <textarea
                 value={inputText}
@@ -564,7 +569,7 @@ export const AITutorWorkspace: React.FC<AITutorWorkspaceProps> = ({
                         </span>
                       </div>
                       <span className="text-[10px] font-mono text-[#94A3B8] tabular-nums">
-                        {step.durationMs}ms
+                        {step.status === 'failed' ? 'Failed · ' : ''}{step.durationMs}ms
                       </span>
                     </div>
                     <p className="text-[11px] text-[#64748B] leading-relaxed pl-5">
@@ -595,6 +600,7 @@ export const AITutorWorkspace: React.FC<AITutorWorkspaceProps> = ({
                   <div className="flex items-center gap-2 text-xs font-semibold text-[#0F172A]">
                     <FileText className="w-3.5 h-3.5 text-[#4338CA] shrink-0" />
                     <span className="truncate">{selectedCitation.documentTitle}</span>
+                    {selectedCitation.retrievalMode === 'lexical' && <span className="shrink-0 text-xs">Keyword match</span>}
                   </div>
 
                   {(selectedCitation.pageNumber || selectedCitation.chunkIndex !== undefined) && (

@@ -18,3 +18,14 @@ secret/
 **/*service-account*.json
 *.pem
 *.key
+*.dump
+*.backup
+*.sql.gz
+*.dump.gz
+*.xlsx
+*.xls
+*.ods
+*.csv
+pilot-data/
+private-rosters/
+db-backups/

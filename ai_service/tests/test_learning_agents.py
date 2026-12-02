@@ -1,7 +1,6 @@
 import asyncio
 import json
 from copy import deepcopy
-from uuid import uuid4
 
 import pytest
 from pydantic import SecretStr
@@ -11,7 +10,6 @@ from ai_service.app.agents.learning import (
     ExplainabilityAgent,
     KnowledgeGraphAgent,
     KnowledgeTracingAgent,
-    AssignmentLearningAgent,
     LearningAnalyticsAgent,
     RecommendationAgent,
     StudentModelingAgent,
@@ -29,7 +27,7 @@ class FakeLearningRepository:
     def __init__(self, user_id="student-1"):
         self.user_id = user_id
         self.records = {}
-        self.fail_assignment_listing = False
+        self.official_examinations = []
         self.data = {
             "profile": {"learningPreferences": ["visual examples"]},
             "enrollments": [{"studentUid": user_id, "courseId": "course-1"}],
@@ -65,15 +63,16 @@ class FakeLearningRepository:
             data["courses"] = [course for course in data["courses"] if course["id"] == course_id]
         return data
 
-    async def get_faculty_course(self, course_id):
-        if course_id != "course-1":
-            raise ForbiddenError("The requested course is not assigned to this faculty account.")
-        return deepcopy(self.data["courses"][0])
-
     async def get_course_materials(self, course_id):
         if course_id != "course-1":
             raise ForbiddenError("The authenticated student is not enrolled in this course.")
         return [{"id": "material-1", "courseId": course_id, "title": "Loops tutorial"}]
+
+    async def get_official_exam_evidence(self, course_id=None):
+        return [
+            row for row in deepcopy(self.official_examinations)
+            if not course_id or row["course_id"] == course_id
+        ]
 
     async def get_agent_record(self, collection_name, record_id):
         record = self.records.get(collection_name, {}).get(record_id)
@@ -82,8 +81,6 @@ class FakeLearningRepository:
         return deepcopy({"id": record_id, **record})
 
     async def list_agent_records(self, collection_name, limit=500):
-        if collection_name == "practice_assessments" and self.fail_assignment_listing:
-            raise ServiceUnavailableError("Assignment history is unavailable.")
         records = self.records.get(collection_name, {})
         return [
             {"id": key, **deepcopy(value)}
@@ -96,35 +93,6 @@ class FakeLearningRepository:
         old = collection.get(record_id, {}) if merge else {}
         collection[record_id] = {**old, **deepcopy(data), "ownerUid": self.user_id}
         return record_id
-
-    async def transition_practice_assessment_state(
-        self,
-        assessment_id,
-        expected_statuses,
-        next_status,
-        payload_patch,
-    ):
-        record = self.records["practice_assessments"].get(assessment_id)
-        if not record or record.get("ownerUid") != self.user_id:
-            raise LookupError("Practice assignment is not accessible.")
-        current_status = record.get("status", "GENERATED")
-        if current_status != next_status and current_status not in expected_statuses:
-            raise ValueError("Practice assignment status transition is not allowed.")
-        if current_status == "SUBMITTED" and next_status == "SUBMITTED":
-            if record.get("submittedAnswers") != payload_patch.get("submittedAnswers"):
-                raise ValueError("This assignment was submitted with different answers.")
-        if current_status == next_status == "IN_PROGRESS":
-            record.update(deepcopy(payload_patch))
-        elif current_status == "IN_PROGRESS" and next_status == "SUBMITTED":
-            record.pop("draftAnswers", None)
-            record.pop("unansweredQuestionIds", None)
-            record.update(deepcopy(payload_patch))
-        elif current_status != next_status or next_status == "RESULTS_PUBLISHED":
-            record.update(deepcopy(payload_patch))
-            record["status"] = next_status
-        if current_status != next_status:
-            record["status"] = next_status
-        return deepcopy(record)
 
     async def record_mastery_evidence(self, concept_id, concept_title, correct, course_id, source_id):
         await self.get_student_data(course_id)
@@ -213,6 +181,9 @@ def build_agents(repository=None, provider=None, settings=None):
 @pytest.mark.asyncio
 async def test_student_model_uses_only_owned_profile_and_explicit_preferences():
     agents, repository, _ = build_agents()
+    repository.records["learning_profiles"] = {
+        "current": {"ownerUid": repository.user_id, "studentNote": "Keep this field"},
+    }
 
     result = await agents.student_modeling.build_profile("course-1")
 
@@ -220,8 +191,40 @@ async def test_student_model_uses_only_owned_profile_and_explicit_preferences():
     assert result["learningPreferences"] == ["visual examples"]
     assert result["preferenceEvidence"] == "explicitly provided"
     assert repository.records["learning_profiles"]["current"]["ownerUid"] == repository.user_id
+    assert repository.records["learning_profiles"]["current"]["studentNote"] == "Keep this field"
     with pytest.raises(ForbiddenError):
         await agents.student_modeling.build_profile("another-student-course")
+
+
+@pytest.mark.asyncio
+async def test_new_student_profile_is_created_with_empty_history_and_no_recommendations():
+    repository = FakeLearningRepository()
+    repository.data.update({
+        "enrollments": [],
+        "courses": [],
+        "progress": [],
+        "activity": [],
+        "assessment_submissions": [],
+        "verified_marks": [],
+        "semester_results": [],
+    })
+    agents, _, _ = build_agents(repository=repository)
+
+    profile = await agents.student_modeling.build_profile()
+    recommendations = await agents.recommendation.recommend()
+
+    assert profile["enrolledCourses"] == []
+    assert repository.records["learning_profiles"]["current"]["ownerUid"] == repository.user_id
+    assert recommendations["recommendations"] == []
+
+
+@pytest.mark.asyncio
+async def test_profile_refresh_with_no_preference_column_preserves_saved_preferences():
+    agents, repository, _ = build_agents()
+    await agents.student_modeling.build_profile()
+    repository.data["profile"] = {}
+    await agents.student_modeling.build_profile()
+    assert repository.records["learning_profiles"]["current"]["learningPreferences"] == ["visual examples"]
 
 
 @pytest.mark.asyncio
@@ -249,77 +252,20 @@ async def test_knowledge_tracing_uses_documented_beta_evidence_update():
 @pytest.mark.asyncio
 async def test_learning_analytics_keeps_verified_marks_separate_from_practice_estimates():
     agents, repository, _ = build_agents()
-    repository.records["practice_assessments"] = {
+    repository.records["practice_submissions"] = {
         "practice-1": {
             "ownerUid": repository.user_id,
             "courseId": "course-1",
-            "status": "RESULTS_PUBLISHED",
-            "result": {
-                "percentage": 40,
-                "totalQuestions": 1,
-                "questionResults": [{"isCorrect": False}],
-            },
+            "percentage": 40,
         },
-        "practice-unpublished": {
-            "ownerUid": repository.user_id,
-            "courseId": "course-1",
-            "status": "GRADED",
-            "result": {
-                "percentage": 100,
-                "totalQuestions": 1,
-                "questionResults": [{"isCorrect": True}],
-            },
-        },
-    }
-    repository.records["practice_submissions"] = {
-        "legacy-practice": {"ownerUid": repository.user_id, "courseId": "course-1", "percentage": 99},
     }
 
     result = await agents.learning_analytics.analyze("course-1")
 
-    assert result["aiPractice"]["attemptCount"] == 1
     assert result["aiPractice"]["averageScore"] == 40
     assert result["verifiedAcademicMarks"][0]["score"] == 87
     assert result["verifiedAcademicMarks"][0]["source"] == "verified_subject_marks"
     assert result["estimatedConceptMastery"] == []
-
-
-def test_assignment_topic_analytics_keeps_identically_named_topics_course_scoped():
-    first = {
-        "id": "assignment-1",
-        "courseId": "course-1",
-        "difficulty": "Intermediate",
-        "result": {
-            "completedAt": "2026-11-15T08:00:00Z",
-            "questionResults": [{"topic": "Normalization", "isCorrect": True}],
-        },
-    }
-    second = {
-        "id": "assignment-2",
-        "courseId": "course-2",
-        "difficulty": "Intermediate",
-        "result": {
-            "completedAt": "2026-11-16T08:00:00Z",
-            "questionResults": [{"topic": "Normalization", "isCorrect": False}],
-        },
-    }
-
-    analysis = AssignmentLearningAgent._analyze(
-        [first, second],
-        {
-            "course-1": {"code": "DBMS"},
-            "course-2": {"code": "Data Structures"},
-        },
-    )
-
-    assert len(analysis["overallTopicMastery"]) == 2
-    assert {
-        (topic["courseId"], topic["courseCode"], topic["accuracy"])
-        for topic in analysis["overallTopicMastery"]
-    } == {
-        ("course-1", "DBMS", 100.0),
-        ("course-2", "Data Structures", 0.0),
-    }
 
 
 @pytest.mark.asyncio
@@ -339,23 +285,6 @@ async def test_knowledge_graph_only_emits_explicit_prerequisite_edges():
 
 
 @pytest.mark.asyncio
-async def test_faculty_knowledge_graph_uses_assigned_course_access():
-    agent = KnowledgeGraphAgent(FakeLearningRepository("faculty-1"))
-    graph = await agent.build(
-        "course-1",
-        is_faculty=True,
-    )
-
-    assert graph["courseId"] == "course-1"
-    assert [concept["title"] for concept in graph["concepts"]] == [
-        "Programming Basics",
-        "Loops",
-    ]
-    with pytest.raises(ForbiddenError, match="assigned to this faculty account"):
-        await agent.build("course-2", is_faculty=True)
-
-
-@pytest.mark.asyncio
 async def test_assessment_agent_generates_private_answer_key_and_grades_practice():
     agents, repository, _ = build_agents()
 
@@ -370,107 +299,22 @@ async def test_assessment_agent_generates_private_answer_key_and_grades_practice
     question = generated["questions"][0]
     saved = repository.records["practice_assessments"][generated["assessmentId"]]
 
+    json.dumps(saved)
     assert generated["aiGenerated"] is True
     assert generated["official"] is False
     assert "answer_index" not in question
     assert saved["questions"][0]["answer_index"] == 0
 
-    await agents.assessment.start(generated["assessmentId"])
     result = await agents.assessment.evaluate(generated["assessmentId"], {question["id"]: 1})
 
     assert result["percentage"] == 0
     assert result["official"] is False
     assert result["questionResults"][0]["score"] == 0
-    assert result["questionResults"][0]["correctOption"] == 0
-    assert result["questionResults"][0]["selectedAnswer"] == "class"
-    assert result["status"] == "RESULTS_PUBLISHED"
-    assert repository.records["practice_assessments"][generated["assessmentId"]]["learningAnalysisStatus"] == "LEARNING_ANALYSIS_PENDING"
+    assert "correctOption" not in result["questionResults"][0]
+    assert repository.records["activity_log"][generated["assessmentId"]]["activityType"] == "ai_practice_assessment_completed"
+    assert repository.records["concept_mastery"]["loops"]["masteryScore"] == 40
 
 
-@pytest.mark.asyncio
-async def test_assignment_submission_requires_all_answers_and_is_retry_safe():
-    agents, repository, _ = build_agents()
-    generated = await agents.assessment.generate(
-        "course-1",
-        None,
-        "Beginner",
-        [],
-        1,
-        "mcq",
-        topics=[],
-    )
-    question = generated["questions"][0]
-    await agents.assessment.start(generated["assessmentId"])
-
-    with pytest.raises(ValueError, match="Answer every question"):
-        await agents.assessment.evaluate(generated["assessmentId"], {})
-    draft = repository.records["practice_assessments"][generated["assessmentId"]]
-    assert draft["status"] == "IN_PROGRESS"
-    assert draft["draftAnswers"] == {}
-    assert draft["unansweredQuestionIds"] == [question["id"]]
-    assert "submittedAnswers" not in draft
-    assert (await agents.assignment_learning.history())["completedAssignments"] == []
-
-    result = await agents.assessment.evaluate(generated["assessmentId"], {question["id"]: 0})
-    retried = await agents.assessment.evaluate(generated["assessmentId"], {question["id"]: 0})
-
-    assert result["submissionId"] == retried["submissionId"]
-    completed = repository.records["practice_assessments"][generated["assessmentId"]]
-    assert completed["status"] == "RESULTS_PUBLISHED"
-    assert "draftAnswers" not in completed
-    assert "unansweredQuestionIds" not in completed
-    assert len(repository.records["practice_submissions"]) == 1
-    with pytest.raises(ValueError, match="different answers"):
-        await agents.assessment.evaluate(generated["assessmentId"], {question["id"]: 1})
-
-
-@pytest.mark.asyncio
-async def test_learning_analysis_failure_preserves_published_assignment_and_can_retry():
-    agents, repository, _ = build_agents()
-    generated = await agents.assessment.generate(
-        "course-1", "Loops", "Intermediate", [], 1, "mcq",
-    )
-    question = generated["questions"][0]
-    await agents.assessment.start(generated["assessmentId"])
-    result = await agents.assessment.evaluate(generated["assessmentId"], {question["id"]: 0})
-
-    repository.fail_assignment_listing = True
-    failed = await agents.assignment_learning.analyze_completed_assignment(generated["assessmentId"])
-    assert failed["status"] == "LEARNING_ANALYSIS_FAILED"
-    assert repository.records["practice_assessments"][generated["assessmentId"]]["result"]["submissionId"] == result["submissionId"]
-
-    repository.fail_assignment_listing = False
-    retried = await agents.assignment_learning.analyze_completed_assignment(generated["assessmentId"])
-    assert retried["status"] == "LEARNING_ANALYSIS_COMPLETED"
-    assert repository.records["practice_assessments"][generated["assessmentId"]]["status"] == "RESULTS_PUBLISHED"
-
-
-@pytest.mark.asyncio
-async def test_learning_history_excludes_unpublished_records_and_detail_is_assignment_scoped():
-    agents, repository, _ = build_agents()
-    unfinished_id = str(uuid4())
-    repository.records["practice_assessments"] = {
-        unfinished_id: {
-            "ownerUid": repository.user_id,
-            "courseId": "course-1",
-            "status": "GRADED",
-            "result": {"totalQuestions": 1, "questionResults": [{"isCorrect": True}]},
-        },
-    }
-
-    assert (await agents.assignment_learning.history())["completedAssignments"] == []
-
-    generated = await agents.assessment.generate(
-        "course-1", "Loops", "Intermediate", [], 1, "mcq",
-    )
-    question = generated["questions"][0]
-    await agents.assessment.start(generated["assessmentId"])
-    await agents.assessment.evaluate(generated["assessmentId"], {question["id"]: 0})
-    detail = await agents.assignment_learning.assignment_detail(generated["assessmentId"])
-
-    assert detail["assignment"]["assignmentNumber"] == 1
-    assert detail["details"]["totalQuestions"] == 1
-    assert len(detail["details"]["questionResults"]) == 1
 @pytest.mark.asyncio
 async def test_assessment_agent_generates_and_grades_descriptive_practice():
     class DescriptiveProvider(FakeProvider):
@@ -516,16 +360,13 @@ async def test_assessment_agent_generates_and_grades_descriptive_practice():
     assert "rubric" not in question
     assert saved_assessment["questions"][0]["reference_answer"]
 
-    await agents.assessment.start(generated["assessmentId"])
     result = await agents.assessment.evaluate(generated["assessmentId"], {
         question["id"]: "The loop exits when the condition becomes false.",
     })
 
     assert result["questionResults"][0]["score"] == 80
     assert "not an official" in result["evidenceNote"]
-    analyzed = await agents.assignment_learning.analyze_completed_assignment(generated["assessmentId"])
-    assert analyzed["status"] == "LEARNING_ANALYSIS_COMPLETED"
-    assert repository.records["practice_assessments"][generated["assessmentId"]]["status"] == "RESULTS_PUBLISHED"
+    assert repository.records["concept_mastery"]["loops"]["evidenceCount"] == 1
 
 
 @pytest.mark.asyncio
@@ -566,13 +407,68 @@ async def test_coordinator_personalized_workflow_runs_specialists_in_order():
 
     assert workflow.task_type == "personalized_learning"
     assert [step["agent_id"] for step in workflow.agent_steps] == [
+        "coordinator",
         "student_modeling",
         "knowledge_tracing",
         "learning_analytics",
         "recommendation",
+        "knowledge_graph",
         "explainability",
     ]
     assert workflow.data["profile"]["enrolledCourses"][0]["courseId"] == "course-1"
+    assert workflow.data["analytics"]["estimatedConceptMastery"] == workflow.data["mastery"]["concepts"]
+
+
+@pytest.mark.asyncio
+async def test_personalized_explainability_includes_published_exam_evidence():
+    repository = FakeLearningRepository()
+    repository.official_examinations = [
+        {
+            "examination_id": "exam-1",
+            "course_id": "course-1",
+            "examination_title": "Synthetic exam one",
+            "marks": 1,
+            "maximum_marks": 20,
+            "topic_evidence": [{
+                "topic_id": "loops",
+                "topic_title": "Loops",
+                "course_unit_id": "unit-1",
+                "marks": 1,
+                "maximum_marks": 20,
+                "outcome_ids": ["outcome-1"],
+                "question_numbers": [1, 2],
+            }],
+        },
+        {
+            "examination_id": "exam-2",
+            "course_id": "course-1",
+            "examination_title": "Synthetic exam two",
+            "marks": 0,
+            "maximum_marks": 10,
+            "topic_evidence": [{
+                "topic_id": "loops",
+                "topic_title": "Loops",
+                "course_unit_id": "unit-1",
+                "marks": 0,
+                "maximum_marks": 10,
+                "outcome_ids": ["outcome-1"],
+                "question_numbers": [1],
+            }],
+        },
+    ]
+    services, _, _ = build_agents(repository)
+
+    workflow = await Coordinator(FakeTutor(), services).execute(
+        "personalized_learning", course_id="course-1",
+    )
+
+    assert workflow.data["analytics"]["officialExaminations"] == repository.official_examinations
+    assert workflow.data["profile"]["verifiedAcademicRecordCount"] == 3
+    assert workflow.data["recommendations"]["recommendations"][0]["evidence"]["examinationIds"] == [
+        "exam-1", "exam-2",
+    ]
+    evidence_sources = {item["source"] for item in workflow.data["explainability"]["evidence"]}
+    assert "published official examination evidence" in evidence_sources
 
 
 @pytest.mark.asyncio
@@ -651,8 +547,29 @@ def test_authenticated_coordinator_routes_real_multi_agent_workflows():
     status = client.get("/api/v1/agents/status", headers=headers)
     assert status.status_code == 200
     status_payload = status.json()
-    assert len(status_payload["agents"]) == 8
+    available_agents = {item["agent_id"] for item in status_payload["agents"]}
+    assert available_agents == {
+        "coordinator", "tutor", "assessment", "student_modeling", "knowledge_tracing",
+        "learning_analytics", "knowledge_graph", "recommendation", "explainability",
+    }
+    assert len(status.json()["agents"]) == 9
+    assert status.json()["workspaces"]["assignment_generation"][0] == "assessment"
     assert set(status_payload["available"]) == {item["agent_id"] for item in status_payload["agents"]}
+
+    recommendations = client.get(
+        "/api/v1/agents/recommendations?course_id=course-1",
+        headers=headers,
+    )
+    assert recommendations.status_code == 200, recommendations.text
+    assert recommendations.json()["task_type"] == "recommendations"
+    assert recommendations.json()["data"]["recommendations"] == []
+    assert [step["agent_id"] for step in recommendations.json()["agent_steps"]] == [
+        "coordinator",
+        "student_modeling",
+        "recommendation",
+        "knowledge_graph",
+        "explainability",
+    ]
 
     personalized = client.post(
         "/api/v1/agents/personalized-learning",
@@ -661,10 +578,12 @@ def test_authenticated_coordinator_routes_real_multi_agent_workflows():
     )
     assert personalized.status_code == 200, personalized.text
     assert [step["agent_id"] for step in personalized.json()["agent_steps"]] == [
+        "coordinator",
         "student_modeling",
         "knowledge_tracing",
         "learning_analytics",
         "recommendation",
+        "knowledge_graph",
         "explainability",
     ]
 
@@ -684,12 +603,6 @@ def test_authenticated_coordinator_routes_real_multi_agent_workflows():
     assessment = generated.json()["data"]
     question = assessment["questions"][0]
     assert "answer_index" not in question
-    started = client.post(
-        f"/api/v1/agents/assessments/{assessment['assessmentId']}/start",
-        headers=headers,
-    )
-    assert started.status_code == 200
-    assert started.json()["status"] == "IN_PROGRESS"
 
     evaluated = client.post(
         f"/api/v1/agents/assessments/{assessment['assessmentId']}/submit",
@@ -698,22 +611,17 @@ def test_authenticated_coordinator_routes_real_multi_agent_workflows():
     )
     assert evaluated.status_code == 200, evaluated.text
     assert [step["agent_id"] for step in evaluated.json()["agent_steps"]] == [
+        "coordinator",
         "assessment",
+        "knowledge_tracing",
+        "student_modeling",
+        "learning_analytics",
+        "knowledge_tracing",
+        "recommendation",
+        "knowledge_graph",
         "explainability",
     ]
     assert evaluated.json()["data"]["official"] is False
-    assert evaluated.json()["data"]["status"] == "RESULTS_PUBLISHED"
-
-    history = client.get("/api/v1/agents/learning/assignments", headers=headers)
-    assert history.status_code == 200, history.text
-    assert history.json()["overview"]["totalAssignmentsCompleted"] == 1
-    assert history.json()["completedAssignments"][0]["assignmentNumber"] == 1
-    detail = client.get(
-        f"/api/v1/agents/learning/assignments/{assessment['assessmentId']}",
-        headers=headers,
-    )
-    assert detail.status_code == 200, detail.text
-    assert detail.json()["details"]["totalQuestions"] == 1
 
 
 def test_coordinator_rejects_missing_auth_foreign_enrollment_and_client_uid():
@@ -733,9 +641,31 @@ def test_coordinator_rejects_missing_auth_foreign_enrollment_and_client_uid():
     )
     assert foreign_course.status_code == 403
 
+    foreign_mastery = client.post(
+        "/api/v1/agents/execute",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"task_type": "knowledge_tracing", "course_id": "another-student-course"},
+    )
+    assert foreign_mastery.status_code == 403
+
     spoofed_identity = client.post(
         "/api/v1/agents/execute",
         headers={"Authorization": "Bearer valid-token"},
         json={"task_type": "student_modeling", "user_id": "student-2"},
     )
     assert spoofed_identity.status_code == 422
+
+
+def test_research_template_reports_only_coordinator_and_keeps_supplied_problem():
+    client = build_api_client(FakeLearningRepository(), None)
+    response = client.post(
+        "/api/v1/agents/execute",
+        headers={"Authorization": "Bearer valid-token"},
+        json={"task_type": "research_planning", "topic": "Sorting", "message": "Compare two methods."},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["workflow_id"] == "research_planning"
+    assert data["data"]["problem_statement"] == "Compare two methods."
+    assert data["data"]["source_verified"] is False
+    assert [step["agent_id"] for step in data["agent_steps"]] == ["coordinator"]

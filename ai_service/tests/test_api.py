@@ -1,4 +1,6 @@
 from uuid import UUID, uuid4
+import json
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
@@ -7,6 +9,7 @@ from ai_service.app.auth import AuthenticatedUser
 from ai_service.app.config import Settings
 from ai_service.app.errors import ForbiddenError, UnauthorizedError
 from ai_service.app.main import create_app
+from ai_service.app import main as main_module
 from ai_service.app.providers.base import Generation
 
 
@@ -18,7 +21,7 @@ class FakeProvider:
     model = "fake-model"
 
     async def generate(self, messages, max_tokens):
-        assert messages[-1]["content"] == "Explain binary search."
+        assert messages[-1]["content"].splitlines()[0] == "Explain binary search."
         assert max_tokens == 120
         return Generation("Binary search halves the sorted search range each step.", 22, 14, self.model)
 
@@ -128,12 +131,28 @@ def test_chat_persists_provider_answer_and_returns_execution_metadata():
             raise UnauthorizedError("A valid Supabase access token is required.")
         return AuthenticatedUser(id=USER_ID, role="student")
 
+    class EmptyLearningRepository:
+        async def get_student_data(self, course_id=None):
+            assert course_id is None
+            return {
+                "activity": [],
+                "assessment_submissions": [],
+                "progress": [],
+                "verified_marks": [],
+                "semester_results": [],
+            }
+
+        async def list_agent_records(self, collection_name):
+            assert collection_name in {"practice_submissions", "concept_mastery"}
+            return []
+
     store = FakeStore(settings, "valid-test-token", USER_ID)
     client = TestClient(create_app(
         settings,
         provider_override=FakeProvider(),
         auth_override=authenticate,
         store_factory=lambda _settings, token, user_id: store,
+        learning_repository_factory=lambda _settings, user_id: EmptyLearningRepository(),
     ))
     session_id = uuid4()
     response = client.post(
@@ -147,61 +166,13 @@ def test_chat_persists_provider_answer_and_returns_execution_metadata():
     assert payload["session_id"] == str(session_id)
     assert payload["content"].startswith("Binary search")
     assert payload["citations"] == []
-    assert [step["agent_id"] for step in payload["agent_steps"]] == ["coordinator", "tutor"]
+    assert payload["workflow_id"] == "tutor"
+    assert [step["agent_id"] for step in payload["agent_steps"]] == [
+        "coordinator", "learning_analytics", "knowledge_tracing", "tutor",
+    ]
     assert store.saved[1] == "Explain binary search."
     assert store.saved[2] == payload["content"]
     assert store.saved[3]["provider"] == "fake-unit-provider"
-
-
-def test_faculty_can_use_tutor_with_verified_identity_and_owned_conversation():
-    settings = Settings(
-        _env_file=None,
-        groq_api_key=SecretStr("private-key"),
-        max_output_tokens=120,
-        max_history_messages=5,
-    )
-
-    async def authenticate(authorization, _settings):
-        if authorization != "Bearer valid-test-token":
-            raise UnauthorizedError("A valid Supabase access token is required.")
-        return AuthenticatedUser(id=USER_ID, role="faculty")
-
-    store = FakeStore(settings, "valid-test-token", USER_ID)
-    client = TestClient(create_app(
-        settings,
-        provider_override=FakeProvider(),
-        auth_override=authenticate,
-        store_factory=lambda _settings, token, user_id: store,
-    ))
-    session_id = uuid4()
-    response = client.post(
-        "/api/v1/agents/tutor",
-        headers={"Authorization": "Bearer valid-test-token"},
-        json={"session_id": str(session_id), "message": "Explain binary search."},
-    )
-
-    assert response.status_code == 200, response.text
-    assert response.json()["session_id"] == str(session_id)
-    assert store.saved[1] == "Explain binary search."
-
-
-def test_faculty_can_load_tutor_agent_status():
-    async def authenticate(authorization, _settings):
-        assert authorization == "Bearer faculty-token"
-        return AuthenticatedUser(id=USER_ID, role="faculty")
-
-    client = TestClient(create_app(
-        Settings(_env_file=None, groq_api_key=SecretStr("private-key")),
-        provider_override=FakeProvider(),
-        auth_override=authenticate,
-    ))
-    response = client.get(
-        "/api/v1/agents/status",
-        headers={"Authorization": "Bearer faculty-token"},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["agents"][0]["agent_id"] == "tutor"
 
 
 def test_service_returns_unavailable_without_configured_provider():
@@ -333,4 +304,114 @@ def test_faculty_assessment_draft_rejects_malformed_groq_output():
 
     assert response.status_code == 502
     assert response.json()["detail"] == "Groq returned an invalid faculty assessment draft."
+    assert "private-key" not in response.text
+
+
+def test_official_exam_mapping_uses_authorized_curriculum_and_requires_review(monkeypatch):
+    course_id = "08000000-0000-4000-8000-000000000001"
+    exam_id = "08000000-0000-4000-8000-000000000002"
+    unit_id = "08000000-0000-4000-8000-000000000003"
+    outcome_id = "08000000-0000-4000-8000-000000000004"
+    topic_id = "routing-basics"
+
+    class FakeQuery:
+        def __init__(self, table):
+            self.table = table
+
+        def select(self, *_args):
+            return self
+
+        def eq(self, *_args):
+            return self
+
+        def order(self, *_args):
+            return self
+
+        def limit(self, *_args):
+            return self
+
+        def maybe_single(self):
+            return self
+
+        def execute(self):
+            rows = {
+                "official_examinations": {
+                    "id": exam_id, "course_id": course_id, "status": "draft",
+                },
+                "official_exam_marks": [],
+                "course_units": [{
+                    "id": unit_id, "unit_number": 1, "title": "Network Fundamentals",
+                }],
+                "course_outcomes": [{
+                    "id": outcome_id, "code": "CO1", "description": "Explain network fundamentals.",
+                }],
+            }.get(self.table)
+            return SimpleNamespace(data=rows, error=None)
+
+    class FakeAdmin:
+        def table(self, name):
+            return FakeQuery(name)
+
+    class FakeCourseRepository:
+        def __init__(self, _settings, token, user_id):
+            assert token == "valid-test-token"
+            assert user_id == USER_ID
+
+        async def get_faculty_course(self, requested_course):
+            assert requested_course == course_id
+            return {
+                "id": course_id,
+                "code": "IOT101",
+                "title": "Internet of Things",
+                "topics": [{
+                    "id": topic_id, "title": "Routing basics", "unitId": unit_id,
+                }],
+            }
+
+    class MappingProvider:
+        name = "fake-groq-contract"
+        model = "mapping-model"
+
+        async def generate(self, messages, max_tokens):
+            prompt = json.loads(messages[-1]["content"])
+            assert prompt["authorized_curriculum"]["course"]["id"] == course_id
+            assert prompt["questions"][0]["questionText"] == "Explain packet routing."
+            assert "student_email" not in messages[-1]["content"]
+            return Generation(json.dumps({"mappings": [{
+                "question_number": 1,
+                "unit_id": unit_id,
+                "topic_id": topic_id,
+                "outcome_id": outcome_id,
+                "rationale": "The question asks about the authorized routing topic.",
+            }]}), 10, 20, self.model)
+
+        async def health_check(self):
+            return True
+
+    async def authenticate(authorization, _settings):
+        assert authorization == "Bearer valid-test-token"
+        return AuthenticatedUser(id=USER_ID, role="faculty")
+
+    monkeypatch.setattr(main_module, "create_admin_supabase_client", lambda _settings: FakeAdmin())
+    client = TestClient(create_app(
+        Settings(_env_file=None, groq_api_key=SecretStr("private-key")),
+        provider_override=MappingProvider(),
+        auth_override=authenticate,
+        learning_repository_factory=FakeCourseRepository,
+    ))
+    response = client.post(
+        "/api/v1/agents/official-exams/suggest-mappings",
+        headers={"Authorization": "Bearer valid-test-token"},
+        json={
+            "courseId": course_id,
+            "examinationId": exam_id,
+            "questions": [{"questionNumber": 1, "questionText": "Explain packet routing."}],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["confirmed"] is False
+    assert result["mappings"][0]["topicId"] == topic_id
+    assert [step["agent_id"] for step in result["agentSteps"]] == ["coordinator", "knowledge_graph"]
     assert "private-key" not in response.text

@@ -9,7 +9,13 @@ from postgrest.exceptions import APIError
 
 from ai_service.app.config import Settings
 from ai_service.app.errors import ForbiddenError, ServiceUnavailableError
-from ai_service.app.supabase_client import create_admin_supabase_client, create_user_supabase_client
+from ai_service.app.supabase_client import (
+    create_admin_supabase_client,
+    create_user_supabase_client,
+    optional_row,
+    response_data,
+    response_rows,
+)
 
 AGENT_RECORD_TYPES = {
     "learning_profiles",
@@ -37,14 +43,46 @@ class SupabaseLearningRepository:
     def _supabase(self):
         return self._client or create_user_supabase_client(self._settings, self._access_token)
 
-    def _admin_supabase(self):
-        return self._client or create_admin_supabase_client(self._settings)
+    async def sync_knowledge_graph(
+        self,
+        course_id: str,
+        concepts: list[dict[str, Any]],
+        relationships: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        def execute_sync():
+            return response_data(self._supabase().rpc(
+                "sync_knowledge_graph",
+                {
+                    "target_course_id": course_id,
+                    "concepts": concepts,
+                    "relationships": relationships,
+                },
+            ).execute())
+
+        try:
+            result = await asyncio.to_thread(execute_sync)
+            return result if isinstance(result, dict) else {}
+        except APIError as error:
+            code = getattr(error, "code", None)
+            if code == "42501":
+                raise ForbiddenError("Course graph access is not authorized.")
+            raise ServiceUnavailableError("The persisted knowledge graph could not be updated.") from error
+
+    def assignment_profile_repository(self):
+        from urllib.parse import urlsplit
+        from ai_service.app.student_profile_repository import StudentProfileRepository
+
+        if self._settings.secure_assignments_enabled and urlsplit(self._settings.supabase_url or "").hostname in {
+            "127.0.0.1", "::1", "localhost",
+        }:
+            return StudentProfileRepository(self._settings, self._user_id)
+        return None
 
     @staticmethod
-    def _run_query(query):
+    def _run_query(query, *, decode=response_data):
         try:
             response = query.execute()
-            return response.data if response is not None else None
+            return decode(response)
         except APIError as error:
             code = getattr(error, "code", None)
             safe_code = (
@@ -147,11 +185,10 @@ class SupabaseLearningRepository:
         client = self._client or create_admin_supabase_client(self._settings)
         profile_data = self._run_query(
             client.table("profiles")
-            .select(
-                "id,email,role,is_approved,institution_id"
-            )
+            .select("id,email,role,is_approved")
             .eq("id", self._user_id)
-            .maybe_single()
+            .maybe_single(),
+            decode=optional_row,
         )
         if (
             not isinstance(profile_data, dict)
@@ -165,11 +202,12 @@ class SupabaseLearningRepository:
             client.table("enrollments")
             .select("*")
             .eq("student_id", self._user_id)
-            .limit(1000)
+            .limit(1000),
+            decode=response_rows,
         )
         enrollments = [
             self._map_enrollment(row)
-            for row in enrollment_rows or []
+            for row in enrollment_rows
             if isinstance(row, dict)
             and str(row.get("status", "active")).lower() in {"active", "enrolled", "completed"}
         ]
@@ -180,8 +218,9 @@ class SupabaseLearningRepository:
                 client.table("courses")
                 .select("*")
                 .in_("id", course_ids)
-                .limit(1000)
-            ) or []
+                .limit(1000),
+                decode=response_rows,
+            )
         courses = [
             self._map_course(row)
             for row in course_rows
@@ -206,7 +245,7 @@ class SupabaseLearningRepository:
         own_records: dict[str, list[dict[str, Any]]] = {}
         for key, table in table_names.items():
             query = client.table(table).select("*").eq("student_id", self._user_id).limit(1000)
-            rows = self._run_query(query) or []
+            rows = self._run_query(query, decode=response_rows)
             mapped = [
                 self._map_record(key, row)
                 for row in rows
@@ -258,13 +297,62 @@ class SupabaseLearningRepository:
         except ServiceUnavailableError:
             raise
 
+    async def get_official_exam_evidence(self, course_id: str | None = None) -> list[dict[str, Any]]:
+        def load():
+            query = self._supabase().table("official_exam_learning_evidence").select(
+                "examination_id,course_id,examination_title,marks,maximum_marks,topic_evidence,source_updated_at"
+            ).eq("student_id", self._user_id).order("source_updated_at", desc=True).limit(100)
+            if course_id:
+                query = query.eq("course_id", course_id)
+            try:
+                return response_rows(query.execute())
+            except APIError as error:
+                if error.code not in {"42P01", "PGRST205"}:
+                    raise ServiceUnavailableError("Official examination evidence could not be loaded.") from error
+                return []
+
+        return await asyncio.to_thread(load)
+
+    async def get_attendance_context(self, course_id: str | None = None) -> list[dict[str, Any]]:
+        def load():
+            query = self._supabase().table("attendance_records").select(
+                "status,attendance_sessions!inner(course_id)"
+            ).eq("student_id", self._user_id).limit(1001)
+            if course_id:
+                query = query.eq("attendance_sessions.course_id", course_id)
+            try:
+                rows = response_rows(query.execute())
+            except APIError as error:
+                if error.code in {"42P01", "PGRST205"}:
+                    return []
+                raise ServiceUnavailableError("Attendance context could not be loaded.") from error
+            if len(rows) > 1000:
+                return []
+            groups = {}
+            for row in rows:
+                session = row.get("attendance_sessions") or {}
+                key = session.get("course_id")
+                if not key:
+                    continue
+                counts = groups.setdefault(key, {"courseId": key, "recorded": 0, "attended": 0, "excused": 0})
+                counts["recorded"] += 1
+                counts["attended"] += row.get("status") in {"present", "late"}
+                counts["excused"] += row.get("status") == "excused"
+            return list(groups.values())
+
+        return await asyncio.to_thread(load)
+
     def _load_faculty_course(self, course_id: str) -> dict[str, Any]:
         response = self._run_query(
             self._supabase()
             .table("courses")
-            .select("*")
+            .select(
+                "id,code,title,description,instructor_id,subject_id,department_id,branch_id,"
+                "regulation_id,academic_year_id,semester_id,credits,topics,status,metadata,created_at,updated_at"
+            )
             .eq("id", course_id)
-            .maybe_single()
+            .maybe_single(),
+            decode=optional_row,
         )
         if not isinstance(response, dict) or str(response.get("instructor_id")) != self._user_id:
             raise ForbiddenError("The requested course is not assigned to this faculty account.")
@@ -281,8 +369,9 @@ class SupabaseLearningRepository:
             .eq("course_id", course_id)
             .eq("published", True)
             .eq("publication_status", "published")
-            .limit(500)
-        ) or []
+            .limit(500),
+            decode=response_rows,
+        )
         return [
             {
                 **row,
@@ -301,17 +390,23 @@ class SupabaseLearningRepository:
         await self.get_student_data(course_id)
         return await asyncio.to_thread(self._load_course_materials, course_id)
 
+    def _agent_record_client(self, collection_name: str):
+        if collection_name == "learning_profiles" and self._client is None:
+            return create_admin_supabase_client(self._settings)
+        return self._supabase()
+
     def _get_agent_record(self, collection_name: str, record_id: str) -> dict[str, Any] | None:
         if collection_name not in AGENT_RECORD_TYPES:
             raise ValueError("Unsupported learning record type.")
         row = self._run_query(
-            self._supabase()
+            self._agent_record_client(collection_name)
             .table("student_agent_records")
             .select("*")
             .eq("owner_id", self._user_id)
             .eq("record_type", collection_name)
             .eq("legacy_id", record_id)
-            .maybe_single()
+            .maybe_single(),
+            decode=optional_row,
         )
         if not isinstance(row, dict):
             return None
@@ -330,15 +425,25 @@ class SupabaseLearningRepository:
     def _list_agent_records(self, collection_name: str, limit: int) -> list[dict[str, Any]]:
         if collection_name not in AGENT_RECORD_TYPES:
             raise ValueError("Unsupported learning record type.")
-        rows = self._run_query(
-            self._supabase()
-            .table("student_agent_records")
-            .select("*")
-            .eq("owner_id", self._user_id)
-            .eq("record_type", collection_name)
-            .order("updated_at", desc=True)
-            .limit(limit)
-        ) or []
+        client = self._supabase()
+        rows = None
+        if self._client is None and collection_name in {"concept_mastery", "practice_submissions"}:
+            try:
+                rows = self._run_query(
+                    client.rpc("read_legacy_agent_records", {"kind": collection_name, "max_rows": limit}),
+                    decode=response_rows,
+                )
+            except ServiceUnavailableError as error:
+                # Existing read compatibility before the migration. Migrated grants deny raw fallback.
+                if getattr(error.__cause__, "code", None) != "PGRST202":
+                    raise
+        if rows is None:
+            rows = self._run_query(
+                client.table("student_agent_records").select("*")
+                .eq("owner_id", self._user_id).eq("record_type", collection_name)
+                .order("updated_at", desc=True).limit(limit),
+                decode=response_rows,
+            )
         return [
             {
                 **(row.get("payload") if isinstance(row.get("payload"), dict) else {}),
@@ -363,33 +468,13 @@ class SupabaseLearningRepository:
     ) -> None:
         if collection_name not in AGENT_RECORD_TYPES:
             raise ValueError("Unsupported learning record type.")
-        if collection_name == "practice_assessments":
-            if merge:
-                raise ValueError("Practice assignments cannot be updated outside lifecycle transitions.")
-            course_id = data.get("courseId")
-            if not isinstance(course_id, str) or not course_id:
-                raise ValueError("Practice assignments require an authorized course.")
-            response = self._run_query(
-                self._admin_supabase().rpc(
-                    "create_practice_assessment",
-                    {
-                        "target_owner_id": self._user_id,
-                        "target_assessment_id": record_id,
-                        "target_course_id": course_id,
-                        "assessment_payload": data,
-                    },
-                )
-            )
-            if not isinstance(response, dict):
-                raise ServiceUnavailableError("Supabase returned an invalid generated assignment.")
-            return
-        client = self._supabase()
+        client = self._agent_record_client(collection_name)
         payload = dict(data)
         if merge:
             current = self._get_agent_record(collection_name, record_id)
             if current:
                 payload = {**current, **payload}
-        course_id = payload.get("courseId")
+        course_id = None if collection_name == "learning_profiles" else payload.get("courseId")
         record = {
             "legacy_id": record_id,
             "owner_id": self._user_id,
@@ -397,22 +482,12 @@ class SupabaseLearningRepository:
             "record_type": collection_name,
             "payload": payload,
         }
-        inserted = self._run_query(
+        self._run_query(
             client.table("student_agent_records").upsert(
                 record,
                 on_conflict="owner_id,record_type,legacy_id",
-                ignore_duplicates=True,
             )
         )
-        if not inserted:
-            # Conflict keys are insert-only for the authenticated database role.
-            self._run_query(
-                client.table("student_agent_records")
-                .update({"course_id": record["course_id"], "payload": payload})
-                .eq("owner_id", self._user_id)
-                .eq("record_type", collection_name)
-                .eq("legacy_id", record_id)
-            )
 
     async def save_agent_record(
         self,
@@ -425,44 +500,6 @@ class SupabaseLearningRepository:
             raise ValueError("Learning records require a stable record ID.")
         await asyncio.to_thread(self._save_agent_record, collection_name, record_id, data, merge)
         return record_id
-
-    def _transition_practice_assessment_state(
-        self,
-        assessment_id: str,
-        expected_statuses: list[str],
-        next_status: str,
-        payload_patch: dict[str, Any],
-    ) -> dict[str, Any]:
-        response = self._run_query(
-            self._admin_supabase().rpc(
-                "transition_practice_assessment_state",
-                {
-                    "target_owner_id": self._user_id,
-                    "target_assessment_id": assessment_id,
-                    "expected_statuses": expected_statuses,
-                    "next_status": next_status,
-                    "payload_patch": payload_patch,
-                },
-            )
-        )
-        if not isinstance(response, dict):
-            raise ServiceUnavailableError("Supabase returned an invalid assignment state.")
-        return response
-
-    async def transition_practice_assessment_state(
-        self,
-        assessment_id: str,
-        expected_statuses: list[str],
-        next_status: str,
-        payload_patch: dict[str, Any],
-    ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            self._transition_practice_assessment_state,
-            assessment_id,
-            expected_statuses,
-            next_status,
-            payload_patch,
-        )
 
     def _record_learning_activity(self, activity_type: str, course_id: str, assessment_id: str) -> None:
         self._run_query(

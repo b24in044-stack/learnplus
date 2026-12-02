@@ -3,6 +3,23 @@ import { createClient } from '@supabase/supabase-js';
 
 const requestClientContext = new AsyncLocalStorage();
 
+export function assertLocalSupabaseUrl() {
+  if (process.env.NODE_ENV === 'production' || process.env.NODE_ENV === 'test') return;
+  const url = process.env.SUPABASE_URL?.trim();
+  if (!url) return;
+
+  try {
+    const parsedUrl = new URL(url);
+    if (
+      ['http:', 'https:'].includes(parsedUrl.protocol)
+      && ['localhost', '127.0.0.1', '[::1]'].includes(parsedUrl.hostname.toLowerCase())
+    ) return;
+  } catch {
+    throw new Error('SUPABASE_URL must be a valid URL for local server processes.');
+  }
+  throw new Error('Local server processes require a loopback SUPABASE_URL; do not combine local keys with a hosted Supabase URL.');
+}
+
 function configuration() {
   const url = process.env.SUPABASE_URL?.trim();
   const publishableKey = process.env.SUPABASE_PUBLISHABLE_KEY?.trim();
@@ -193,10 +210,26 @@ export function isSupabaseSchemaUnavailable(error) {
 async function loadProfile(client, userId) {
   const primary = await client
     .from('profiles')
-    .select('id,email,role,institution_id,is_approved')
+    .select('id,email,role,institution_id,is_approved,is_active,roll_number,employee_id')
     .eq('id', userId)
     .maybeSingle();
   if (!primary.error) return primary;
+  if (isSupabaseSchemaUnavailable(primary.error)) {
+    const institutionLegacy = await client
+      .from('profiles')
+      .select('id,email,role,institution_id,is_approved')
+      .eq('id', userId)
+      .maybeSingle();
+    if (!institutionLegacy.error) return institutionLegacy;
+  }
+  if (isSupabaseSchemaUnavailable(primary.error)) {
+    const legacy = await client
+      .from('profiles')
+      .select('id,email,role,is_approved')
+      .eq('id', userId)
+      .maybeSingle();
+    if (!legacy.error) return legacy;
+  }
   if (!isMissingInstitutionColumn(primary.error)) return primary;
 
   const legacy = await client
@@ -219,6 +252,12 @@ export async function authenticateSupabaseToken(accessToken) {
   const { data: authData, error: authError } = await client.auth.getUser(accessToken);
   if (authError) throw authError;
   if (!authData.user) return null;
+  if (!authData.user.email_confirmed_at) {
+    const error = new Error('Email verification is required before accessing this account.');
+    error.status = 403;
+    error.code = 'EMAIL_NOT_VERIFIED';
+    throw error;
+  }
 
   const { data: profile, error: profileError } = await loadProfile(
     getAdminSupabaseClient(),
@@ -232,10 +271,17 @@ export async function authenticateSupabaseToken(accessToken) {
     error.code = 'approval_status_unavailable';
     throw error;
   }
+  if (typeof profile.is_active !== 'undefined' && typeof profile.is_active !== 'boolean') {
+    const error = new Error('The trusted application profile does not expose an account activity status.');
+    error.status = 503;
+    error.code = 'account_activity_unavailable';
+    throw error;
+  }
 
   return {
     client,
     requestedRole: authData.user.user_metadata?.requested_role,
+    verifiedEmail: authData.user.email_confirmed_at ? authData.user.email : null,
     user: {
       id: profile.id,
       name: authData.user.user_metadata?.full_name || '',
@@ -243,6 +289,7 @@ export async function authenticateSupabaseToken(accessToken) {
       role: profile.role === 'faculty' ? 'instructor' : profile.role,
       institutionId: profile.institution_id || '',
       isApproved: profile.is_approved,
+      isActive: typeof profile.is_active === 'boolean' ? profile.is_active : true,
       avatarUrl: '',
       department: '',
       enrolledSince: '',

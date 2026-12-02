@@ -23,43 +23,16 @@ def configured_settings():
 
 
 @pytest.mark.asyncio
-async def test_auth_verifies_supabase_token_and_loads_server_role(monkeypatch):
+@pytest.mark.parametrize("missing", [False, True])
+async def test_auth_verifies_supabase_token_and_loads_server_role(monkeypatch, missing):
     class FakeAuth:
         def get_user(self, token):
             assert token == "access-token"
             return SimpleNamespace(user=SimpleNamespace(id=USER_ID))
 
-    @pytest.mark.asyncio
-    async def test_tutor_auth_accepts_students_and_faculty_but_not_admins(monkeypatch):
-        monkeypatch.setattr(
-            auth_module,
-            "_verify_and_load_profile",
-            lambda token, settings: (USER_ID, "faculty", True),
-        )
-        faculty = await auth_module.authenticate_tutor_request("tutor-token", configured_settings())
-        assert faculty.id == USER_ID
-        assert faculty.role == "faculty"
-
-        monkeypatch.setattr(
-            auth_module,
-            "_verify_and_load_profile",
-            lambda token, settings: (USER_ID, "student", True),
-        )
-        student = await auth_module.authenticate_tutor_request("tutor-token", configured_settings())
-        assert student.role == "student"
-
-        monkeypatch.setattr(
-            auth_module,
-            "_verify_and_load_profile",
-            lambda token, settings: (USER_ID, "admin", True),
-        )
-        with pytest.raises(ForbiddenError, match="student and faculty accounts only"):
-            await auth_module.authenticate_tutor_request("tutor-token", configured_settings())
-
-
     class FakeQuery:
         def select(self, fields):
-            assert fields == "role,is_approved"
+            assert fields == "role,is_approved,is_active"
             return self
 
         def eq(self, field, value):
@@ -70,7 +43,7 @@ async def test_auth_verifies_supabase_token_and_loads_server_role(monkeypatch):
             return self
 
         def execute(self):
-            return SimpleNamespace(data={"role": "student", "is_approved": True})
+            return None if missing else SimpleNamespace(data={"role": "student", "is_approved": True, "is_active": True})
 
     class FakeClient:
         auth = FakeAuth()
@@ -89,6 +62,11 @@ async def test_auth_verifies_supabase_token_and_loads_server_role(monkeypatch):
         "create_admin_supabase_client",
         lambda settings: FakeClient(),
     )
+
+    if missing:
+        with pytest.raises(ForbiddenError, match="No trusted application profile"):
+            await auth_module.authenticate_request("Bearer access-token", configured_settings())
+        return
 
     user = await auth_module.authenticate_request("Bearer access-token", configured_settings())
 
@@ -154,6 +132,23 @@ async def test_faculty_auth_accepts_only_trusted_faculty_role(monkeypatch):
         await auth_module.authenticate_faculty_request("Bearer access-token", configured_settings())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["student", "faculty", "admin"])
+async def test_any_role_auth_accepts_active_approved_application_roles(monkeypatch, role):
+    monkeypatch.setattr(
+        auth_module,
+        "_verify_and_load_profile",
+        lambda token, settings: (USER_ID, role, True, True),
+    )
+
+    user = await auth_module.authenticate_any_request("Bearer access-token", configured_settings())
+
+    assert user.id == USER_ID
+    assert user.role == role
+    assert user.is_approved is True
+    assert user.is_active is True
+
+
 class FakeQuery:
     def __init__(self, data):
         self.data = data
@@ -196,7 +191,9 @@ class FakeQuery:
         else:
             data = self.data
         if self.single and isinstance(data, list):
-            data = data[0] if data else None
+            if not data:
+                return None
+            data = data[0]
         return SimpleNamespace(data=data)
 
 

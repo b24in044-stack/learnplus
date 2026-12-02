@@ -32,11 +32,13 @@ class FakeEmbeddings:
 
 
 class FakeRAGRepository:
-    def __init__(self, _settings, token, user_id, *, no_matches=False, empty_file=False):
+    def __init__(self, _settings, token, user_id, *, no_matches=False, empty_file=False, file_type="text", file_bytes=None):
         assert token == "verified-access-token"
         assert user_id == USER_ID
         self.no_matches = no_matches
         self.empty_file = empty_file
+        self.file_type = file_type
+        self.file_bytes = file_bytes
         self.statuses = []
         self.persisted = None
         self.searched_course_id = None
@@ -51,7 +53,7 @@ class FakeRAGRepository:
             "course_id": course_id or str(uuid4()),
             "storage_path": f"{USER_ID}/course/notes.txt",
             "title": "Lecture notes",
-            "file_type": "text",
+            "file_type": self.file_type,
             "file_size_bytes": 100,
             "status": "uploaded",
             "metadata": {},
@@ -66,11 +68,18 @@ class FakeRAGRepository:
             self.persisted = metadata
 
     async def download(self, _storage_path, _document_id=None, _course_id=None):
-        return b"" if self.empty_file else b"Recursion is a function that calls itself."
+        return b"" if self.empty_file else self.file_bytes or b"Recursion is a function that calls itself."
 
     async def replace_chunks(self, document, chunks, vectors):
         assert document["owner_id"] == str(USER_ID)
-        assert len(chunks) == len(vectors) == 1
+        assert len(chunks) == 1
+        assert vectors is None or len(vectors) == 1
+        self.vectors = vectors
+
+    async def search_keywords(self, _query, limit=5, course_id=None):
+        if course_id is None:
+            return await self.search(None, limit=limit)
+        return await self.search(None, limit=limit, course_id=course_id)
 
     async def search(self, _query_vector, limit=5, course_id=None):
         assert limit in {1, 5}
@@ -120,6 +129,10 @@ class FakeConversationStore:
 
 
 class FakeLearningRepository:
+    async def list_agent_records(self, collection_name):
+        assert collection_name in {"practice_submissions", "concept_mastery"}
+        return []
+
     async def get_student_data(self, course_id=None):
         if course_id and course_id != COURSE_ID:
             raise ForbiddenError("The authenticated student is not enrolled in this course.")
@@ -192,6 +205,63 @@ def test_document_ingestion_returns_actual_extraction_and_embedding_result():
         "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
     }
     assert repository.statuses == ["processing"]
+
+
+def test_docx_document_ingestion_reaches_extraction_and_embedding():
+    import io
+    from docx import Document
+
+    buffer = io.BytesIO()
+    document = Document()
+    document.add_paragraph("AVL trees use rotations to restore balance.")
+    document.save(buffer)
+    repository = FakeRAGRepository(None, "verified-access-token", USER_ID, file_type="docx", file_bytes=buffer.getvalue())
+    client, _ = build_client(lambda *_args: repository)
+
+    response = client.post(
+        "/api/v1/documents/ingest",
+        headers={"Authorization": "Bearer verified-access-token"},
+        json={"document_id": str(DOCUMENT_ID)},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["chunks_count"] == 1
+    assert response.json()["embedding_model"] == "sentence-transformers/all-MiniLM-L6-v2"
+    assert repository.statuses == ["processing"]
+
+
+def test_document_ingestion_and_search_work_without_embeddings():
+    repository = FakeRAGRepository(None, "verified-access-token", USER_ID)
+    client, _ = build_client(lambda *_args: repository, settings_overrides={"embedding_enabled": False})
+    headers = {"Authorization": "Bearer verified-access-token"}
+    ingestion = client.post("/api/v1/documents/ingest", headers=headers, json={"document_id": str(DOCUMENT_ID)})
+    assert ingestion.status_code == 200
+    assert ingestion.json()["embedding_model"] == "lexical-only"
+    assert repository.vectors is None
+    search = client.post("/api/v1/rag/search", headers=headers, json={"query": "recursion", "course_id": COURSE_ID})
+    assert search.status_code == 200
+    assert search.json()["retrieval_mode"] == "lexical"
+    assert search.json()["embedding_model"] is None
+
+
+def test_lexical_search_retries_known_question_framing_in_same_course():
+    class FramedQuestionRepository(FakeRAGRepository):
+        queries = []
+
+        async def search_keywords(self, query, limit, course_id):
+            self.queries.append((query, course_id))
+            if len(self.queries) == 1:
+                return []
+            return await super().search_keywords(query, limit, course_id)
+
+    repository = FramedQuestionRepository(None, "verified-access-token", USER_ID)
+    client, _ = build_client(lambda *_args: repository, settings_overrides={"embedding_enabled": False})
+    question = "According to the handout, what is recursion?"
+    response = client.post("/api/v1/rag/search", headers={"Authorization": "Bearer verified-access-token"},
+                           json={"query": question, "course_id": COURSE_ID})
+    assert response.status_code == 200
+    assert response.json()["results"]
+    assert repository.queries == [(question, COURSE_ID), ("recursion?", COURSE_ID)]
 
 
 def test_document_ingestion_passes_selected_course_context_to_repository():
@@ -443,3 +513,21 @@ def test_agent_status_reports_rag_unavailable_when_database_probe_fails():
 
     assert response.status_code == 200
     assert response.json()["rag_available"] is False
+
+
+def test_agent_status_is_available_to_an_authorized_administrator():
+    repository = FakeRAGRepository(None, "verified-access-token", USER_ID)
+    client, _ = build_client(lambda *_args: repository)
+
+    async def authenticate_admin(authorization, _settings):
+        assert authorization == "Bearer verified-access-token"
+        return AuthenticatedUser(USER_ID, "admin")
+
+    client.app.state.auth_override = authenticate_admin
+    response = client.get(
+        "/api/v1/agents/status",
+        headers={"Authorization": "Bearer verified-access-token"},
+    )
+
+    assert response.status_code == 200
+    assert len(response.json()["agents"]) == 9

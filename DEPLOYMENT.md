@@ -5,28 +5,6 @@ FastAPI AI service, and the existing Supabase project. Deploy the Express and AI
 services separately, with the AI service reachable from Express over a private
 service URL where the hosting platform supports one.
 
-## Single-service Render Free deployment
-
-`render.free.yaml` and `Dockerfile.free` define an alternative to the paid
-multi-service Blueprint above. One Docker web service runs Express on Render's
-assigned `PORT` and FastAPI on loopback port `8100`; FastAPI is not exposed
-publicly. The startup supervisor waits for FastAPI's `/live` endpoint before
-starting Express and exits if either process stops. In production,
-`/api/v1/health` returns HTTP 503 unless FastAPI and Supabase are ready.
-
-The Free image disables sentence-transformer embeddings, so semantic
-document retrieval is unavailable in this configuration. Do not describe it
-as active.
-
-For a controlled rollout, use the existing `learnplus` service and preserve
-its environment variables and Free plan. Set the runtime to Docker, the build
-context to the repository root, the Dockerfile to `./Dockerfile.free`, the
-Docker command override to blank, and the health check path to
-`/api/v1/health`. Keep auto-deploy off during the rollout and deploy manually
-after reviewing the hotfix. Render documents changing an existing service's
-runtime [here](https://render.com/docs/native-runtimes#changing-a-services-runtime)
-and [Docker deployments here](https://render.com/docs/docker).
-
 ## Render Blueprint
 
 The root `render.yaml` defines three Render services from the `main` branch:

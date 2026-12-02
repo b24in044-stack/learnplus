@@ -70,6 +70,54 @@ test('AI proxy accepts Render private host:port service addresses', async () => 
   assert.equal(res.statusCode, 200);
 });
 
+test('AI proxy preserves list responses from assignment history and catalog', async () => {
+  for (const path of ['/agents/assignments', '/agents/assignments/catalog']) {
+    const res = createResponseRecorder();
+    await proxyAgentRequest(createRequest({ path, url: path }), res, {
+      fetchImpl: async () => Response.json([]),
+    });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body, []);
+  }
+});
+
+test('AI proxy preserves secure assignment JSON for duplicate-answer validation', async () => {
+  const path = '/agents/assignments/1234/submit';
+  const raw = Buffer.from('{"responses":{"question":"A","question":"B"},"revision":0}');
+  const res = createResponseRecorder();
+  await proxyAgentRequest(createRequest({
+    path, url: path, method: 'POST', secureAssignmentBody: raw, body: JSON.parse(raw.toString()),
+  }), res, {
+    fetchImpl: async (_url, options) => {
+      assert.equal(options.body, raw);
+      return new Response(JSON.stringify({ detail: 'Duplicate responses' }), {
+        status: 422, headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  assert.equal(res.statusCode, 422);
+});
+
+test('AI proxy forwards workbook bytes without base64 expansion', async () => {
+  const file = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x01, 0x02]);
+  const res = createResponseRecorder();
+  await proxyAgentRequest(createRequest({
+    path: '/agents/official-exams/parse-workbook',
+    url: '/agents/official-exams/parse-workbook',
+    method: 'POST',
+    file: { buffer: file },
+  }), res, {
+    fetchImpl: async (_url, options) => {
+      assert.equal(options.headers['Content-Type'], 'application/octet-stream');
+      assert.deepEqual(options.body, file);
+      return Response.json({ csv: 'roll_number,marks\nSYN-001,8' });
+    },
+  });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.csv, 'roll_number,marks\nSYN-001,8');
+});
+
 test('AI proxy reports a safe correlated error when the service connection is refused', async () => {
   const res = createResponseRecorder();
   const logs = [];

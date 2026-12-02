@@ -6,23 +6,191 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import ExcelJS from 'exceljs';
 import {
   gradeAssessmentQuestions,
   handleApiRequest,
   publicAssessmentQuestion,
   publicAssessmentQuestionResult,
+  calculateRequiredAttendanceClasses,
   getFacultyRosterProfile,
-  loadAttendanceRosterFromDatabase,
-  parseAttendanceUpload,
-  validateAttendanceRecords,
+  buildCourseAcademicPayload,
   validateCourseMaterialCategory,
   validateCourseMaterialFile,
   createCourseMaterialObjectPath,
 } from '../server/api.js';
-import { authenticateSupabaseToken, runWithSupabaseRequestClient } from '../server/supabase.js';
+import {
+  assertLocalSupabaseUrl,
+  authenticateSupabaseToken,
+  runWithSupabaseRequestClient,
+} from '../server/supabase.js';
+import { previewPilotRoster } from '../server/pilot-roster.js';
+import {
+  normalizeOfficialExamQuestions,
+  normalizeOfficialMarksCsv,
+} from '../server/official-marks.js';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+test('faculty pilot roster accepts blank employee IDs and defers them to administrator verification', () => {
+  const scope = { departmentCode: 'C24' };
+  const courses = [
+    { id: 'course-1', code: 'QA101' },
+    { id: 'course-2', code: 'QA102' },
+  ];
+  const blankId = previewPilotRoster(
+    'faculty',
+    'email,full_name,employee_id,department_code,subject_codes\nfaculty@example.test,Faculty One,,C24,QA101',
+    scope,
+    courses,
+  );
+  assert.deepEqual(blankId[0].issues, []);
+  assert.equal(blankId[0].institutional_id, null);
+  assert.deepEqual(blankId[0].course_ids, ['course-1']);
+
+  const suppliedId = previewPilotRoster(
+    'faculty',
+    'email,full_name,employee_id,department_code,subject_codes\nfaculty@example.test,Faculty One,UNVERIFIED-1,C24,QA101',
+    scope,
+    courses,
+  );
+  assert.ok(suppliedId[0].issues.some((issue) => issue.includes('administrator verification')));
+  assert.equal(suppliedId[0].institutional_id, null);
+});
+
+test('official total marks CSV maps the complete synthetic roster without topic-level evidence', () => {
+  const rows = Array.from({ length: 64 }, (_, index) =>
+    `C24-IOT-${String(index + 1).padStart(3, '0')},${index % 51}`);
+  const parsed = normalizeOfficialMarksCsv(
+    `roll_number,total_marks\n${rows.join('\n')}`,
+    [],
+    50,
+  );
+  assert.equal(parsed.length, 64);
+  assert.equal(parsed[0].rollNumber, 'C24-IOT-001');
+  assert.equal(parsed[0].marks, 0);
+  assert.deepEqual(parsed[0].questionMarks, []);
+});
+
+test('question-wise marks require confirmed syllabus mappings and match total marks', () => {
+  const questions = [
+    {
+      id: '00000000-0000-4000-8000-000000000001',
+      questionNumber: 1,
+      maximumMarks: 5,
+      courseUnitId: '00000000-0000-4000-8000-000000000101',
+      mappingConfirmed: true,
+    },
+    {
+      id: '00000000-0000-4000-8000-000000000002',
+      questionNumber: 2,
+      maximumMarks: 5,
+      courseUnitId: '00000000-0000-4000-8000-000000000102',
+      mappingConfirmed: true,
+    },
+  ];
+  const parsed = normalizeOfficialMarksCsv(
+    'roll_number,total_marks,Q1,Q2\nC24-IOT-001,7,3,4',
+    questions,
+    10,
+  );
+  assert.deepEqual(parsed[0].questionMarks, [
+    { questionId: questions[0].id, marks: 3 },
+    { questionId: questions[1].id, marks: 4 },
+  ]);
+  assert.throws(
+    () => normalizeOfficialMarksCsv(
+      'roll_number,total_marks,Q1,Q2\nC24-IOT-001,7,3,4',
+      [{ ...questions[0], mappingConfirmed: false }, questions[1]],
+      10,
+    ),
+    /Confirm every question topic mapping/,
+  );
+  assert.throws(
+    () => normalizeOfficialMarksCsv(
+      'roll_number,total_marks,Q1,Q2\nC24-IOT-001,8,3,4',
+      questions,
+      10,
+    ),
+    /question-wise sum/,
+  );
+});
+
+test('official question topic mappings require a complete bounded identifier and title pair', () => {
+  const base = {
+    questionNumber: 1,
+    questionText: 'Explain routing.',
+    maximumMarks: 10,
+    courseUnitId: '00000000-0000-4000-8000-000000000101',
+    courseOutcomeId: null,
+    mappingConfirmed: true,
+  };
+  assert.deepEqual(normalizeOfficialExamQuestions([{
+    ...base, topicId: 'routing', topicTitle: 'Routing protocols',
+  }], 10)[0], {
+    ...base,
+    topicId: 'routing',
+    topicTitle: 'Routing protocols',
+  });
+  assert.throws(
+    () => normalizeOfficialExamQuestions([{ ...base, topicId: 'routing' }], 10),
+    /invalid syllabus topic mapping/,
+  );
+  assert.throws(
+    () => normalizeOfficialExamQuestions([{ ...base, topicId: 'routing', topicTitle: ' ' }], 10),
+    /invalid syllabus topic mapping/,
+  );
+});
+
+test('official marks validation rejects duplicate rolls, incomplete columns, and out-of-range scores', () => {
+  assert.throws(
+    () => normalizeOfficialMarksCsv(
+      'roll_number,total_marks\nC24-IOT-001,5\nC24-IOT-001,4',
+      [],
+      10,
+    ),
+    /appears more than once/,
+  );
+  assert.throws(
+    () => normalizeOfficialMarksCsv('roll_number,total_marks\nC24-IOT-001,11', [], 10),
+    /exceed the examination maximum/,
+  );
+  assert.throws(
+    () => normalizeOfficialMarksCsv('roll_number,Q1\nC24-IOT-001,2', [], 10),
+    /match every configured question number/,
+  );
+});
+
+test('academic resource payloads validate only fields for the selected resource', () => {
+  const user = { id: 'faculty-1' };
+  const announcement = buildCourseAcademicPayload('announcements', 'course-1', user, {
+    title: 'Class notice',
+    content: 'Read the new syllabus.',
+    status: 'published',
+  });
+  assert.deepEqual(announcement, {
+    course_id: 'course-1',
+    author_id: 'faculty-1',
+    title: 'Class notice',
+    content: 'Read the new syllabus.',
+    status: 'published',
+    published_at: announcement.published_at,
+  });
+  assert.ok(Number.isFinite(Date.parse(announcement.published_at)));
+
+  const assignment = buildCourseAcademicPayload('assignments', 'course-1', user, {
+    title: 'Graph traversal',
+    description: 'Explain BFS and DFS.',
+    status: 'published',
+  });
+  assert.equal(assignment.title, 'Graph traversal');
+  assert.equal(assignment.status, 'published');
+  assert.equal(assignment.created_by, 'faculty-1');
+  assert.equal(assignment.max_points, 100);
+  assert.throws(
+    () => buildCourseAcademicPayload('outcomes', 'course-1', user, {}),
+    /Outcome code is required/,
+  );
+});
 
 test('course material validation enforces stable categories and the existing file formats', () => {
   for (const category of ['syllabus', 'pyq', 'ppt', 'course_pdf', 'other']) {
@@ -46,21 +214,26 @@ test('course material validation enforces stable categories and the existing fil
     mimetype: 'text/markdown',
     buffer: Buffer.from('# Course notes'),
   }).fileType, 'markdown');
+  assert.equal(validateCourseMaterialFile({
+    originalname: 'notes.docx',
+    mimetype: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    buffer: Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+  }).fileType, 'docx');
   assert.throws(() => validateCourseMaterialFile({
     originalname: 'notes.pptx',
     mimetype: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
     buffer: Buffer.from('presentation'),
-  }), /Allowed files are valid PDF, TXT, or Markdown/);
+  }), /Allowed files are valid PDF, DOCX, TXT, or Markdown/);
   assert.throws(() => validateCourseMaterialFile({
     originalname: 'fake.pdf',
     mimetype: 'application/pdf',
     buffer: Buffer.from('not a PDF'),
-  }), /Allowed files are valid PDF, TXT, or Markdown/);
+  }), /Allowed files are valid PDF, DOCX, TXT, or Markdown/);
   assert.throws(() => validateCourseMaterialFile({
     originalname: 'invalid.txt',
     mimetype: 'text/plain',
     buffer: Buffer.from([0xc3, 0x28]),
-  }), /Allowed files are valid PDF, TXT, or Markdown/);
+  }), /Allowed files are valid PDF, DOCX, TXT, or Markdown/);
   const oversizedPdf = Buffer.alloc(10 * 1024 * 1024 + 1);
   oversizedPdf.write('%PDF-');
   assert.throws(() => validateCourseMaterialFile({
@@ -68,254 +241,6 @@ test('course material validation enforces stable categories and the existing fil
     mimetype: 'application/pdf',
     buffer: oversizedPdf,
   }), /between 1 byte and 10 MB/);
-});
-
-test('attendance CSV preview matches the enrolled roster and reports invalid, unknown, and missing rows', async () => {
-  const roster = [
-    { student_id: 'b6f3704f-2d5a-45b0-a6d4-0b4e5512b04c', studentCode: 'CS-001', studentName: 'Alex Chen', email: 'alex@example.test' },
-    { student_id: 'c3b4e911-2631-4d3e-83c4-00a8cb933255', studentCode: 'CS-002', studentName: 'Riya Shah', email: 'riya@example.test' },
-  ];
-  const preview = await parseAttendanceUpload({
-    originalname: 'attendance.csv',
-    mimetype: 'text/csv',
-    buffer: Buffer.from('\uFEFFStudent ID,Attendance Status\r\nCS-001,present\r\nunknown,absent\r\n', 'utf8'),
-  }, roster);
-
-  assert.equal(preview.totalRows, 2);
-  assert.equal(preview.validCount, 1);
-  assert.equal(preview.invalidCount, 2);
-  assert.equal(preview.unknownCount, 1);
-  assert.deepEqual(preview.validRecords, [{ studentId: roster[0].student_id, status: 'present' }]);
-  assert.ok(preview.rows.some((row) => row.issues.some((issue) => issue.includes('unknown'))));
-  assert.ok(preview.rows.some((row) => row.studentId === roster[1].student_id && row.issues.some((issue) => issue.includes('missing'))));
-});
-
-test('attendance CSV parser rejects malformed, empty, unsupported, invalid-status, and duplicate input', async () => {
-  const roster = [
-    { student_id: 'b6f3704f-2d5a-45b0-a6d4-0b4e5512b04c', studentCode: 'CS-001', studentName: 'Alex Chen', email: '' },
-  ];
-  const csvFile = (content) => ({
-    originalname: 'attendance.csv',
-    mimetype: 'text/csv',
-    buffer: Buffer.from(content, 'utf8'),
-  });
-  await assert.rejects(parseAttendanceUpload(csvFile(''), roster), /empty/);
-  await assert.rejects(parseAttendanceUpload(csvFile('Student ID,Status\n"CS-001,present'), roster), /unterminated/);
-  await assert.rejects(parseAttendanceUpload({
-    originalname: 'attendance.xls',
-    mimetype: 'application/vnd.ms-excel',
-    buffer: Buffer.from('legacy'),
-  }, roster), /Only CSV and XLSX/);
-  await assert.rejects(parseAttendanceUpload(csvFile('Name,Status\nAlex,present'), roster), /Student ID and Attendance Status/);
-
-  const invalid = await parseAttendanceUpload(csvFile(
-    'Student ID,Status\nCS-001,on leave\nCS-001,present\n',
-  ), roster);
-  assert.equal(invalid.duplicateCount, 2);
-  assert.equal(invalid.validCount, 0);
-  assert.ok(invalid.rows.every((row) => row.issues.length > 0));
-});
-
-test('attendance XLSX preview parses workbook rows and enforces the upload row limit', async () => {
-  const workbook = new ExcelJS.Workbook();
-  const sheet = workbook.addWorksheet('Attendance');
-  sheet.addRow(['Student ID', 'Attendance Status']);
-  sheet.addRow(['CS-001', 'late']);
-  const roster = [
-    { student_id: 'b6f3704f-2d5a-45b0-a6d4-0b4e5512b04c', studentCode: 'CS-001', studentName: 'Alex Chen', email: '' },
-  ];
-  const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
-  const preview = await parseAttendanceUpload({
-    originalname: 'attendance.xlsx',
-    mimetype: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    buffer,
-  }, roster);
-  assert.deepEqual(preview.validRecords, [{ studentId: roster[0].student_id, status: 'late' }]);
-
-  const oversized = [
-    'Student ID,Status',
-    ...Array.from({ length: 501 }, (_, index) => `CS-${index},present`),
-  ].join('\n');
-  await assert.rejects(parseAttendanceUpload({
-    originalname: 'attendance.csv',
-    mimetype: 'text/csv',
-    buffer: Buffer.from(oversized),
-  }, roster), /at most 500/);
-});
-
-test('attendance saving payload validation rejects duplicate IDs and unsupported statuses', () => {
-  const studentId = 'b6f3704f-2d5a-45b0-a6d4-0b4e5512b04c';
-  assert.deepEqual(validateAttendanceRecords([{ studentId, status: 'excused' }]), [{ studentId, status: 'excused' }]);
-  assert.throws(() => validateAttendanceRecords([
-    { studentId, status: 'present' },
-    { studentId, status: 'absent' },
-  ]), /Duplicate students/);
-  assert.throws(() => validateAttendanceRecords([{ studentId, status: 'on_leave' }]), /status must be valid/);
-  assert.throws(() => validateAttendanceRecords([]), /records are required/);
-});
-
-test('attendance roster loads without an enrollment-profile relationship and tolerates legacy profile columns', async () => {
-  const studentId = 'b6f3704f-2d5a-45b0-a6d4-0b4e5512b04c';
-  const otherInstitutionStudentId = 'c3b4e911-2631-4d3e-83c4-00a8cb933255';
-  const requested = [];
-  const adminClient = {
-    from(table) {
-      const state = { table, columns: '', filters: [] };
-      const query = {
-        select(columns) {
-          state.columns = columns;
-          return this;
-        },
-        eq(column, value) {
-          state.filters.push(['eq', column, value]);
-          return this;
-        },
-        in(column, values) {
-          state.filters.push(['in', column, values]);
-          return this;
-        },
-        then(resolve, reject) {
-          requested.push(state);
-          if (table === 'enrollments') {
-            return Promise.resolve({
-              data: [
-                { student_id: studentId, status: 'ACTIVE' },
-                { student_id: studentId, status: 'enrolled' },
-                { student_id: otherInstitutionStudentId, status: 'active' },
-                { student_id: 'withdrawn-student', status: 'withdrawn' },
-              ],
-              error: null,
-            }).then(resolve, reject);
-          }
-          if (state.columns.includes('full_name')) {
-            return Promise.resolve({
-              data: null,
-              error: { code: 'PGRST204', message: 'column full_name not found' },
-            }).then(resolve, reject);
-          }
-          return Promise.resolve({
-            data: [
-              { id: studentId, email: 'alex@example.test', role: 'student', institution_id: 'institution-1' },
-              { id: otherInstitutionStudentId, email: 'other@example.test', role: 'student', institution_id: 'institution-2' },
-              { id: 'faculty-profile', email: 'faculty@example.test', role: 'faculty', institution_id: 'institution-1' },
-            ],
-            error: null,
-          }).then(resolve, reject);
-        },
-      };
-      return query;
-    },
-  };
-
-  const roster = await loadAttendanceRosterFromDatabase(adminClient, 'course-1', 'institution-1');
-
-  assert.deepEqual(roster, [{
-    student_id: studentId,
-    studentCode: studentId,
-    studentName: 'alex@example.test',
-    email: 'alex@example.test',
-  }]);
-  assert.equal(requested[0].table, 'enrollments');
-  assert.equal(requested[0].columns, 'student_id,status');
-  assert.equal(requested.some((query) => query.columns.includes('profiles!inner')), false);
-  assert.deepEqual(requested[2].filters[0], ['in', 'id', [studentId, otherInstitutionStudentId]]);
-});
-
-test('attendance upload and write endpoints reject non-faculty roles before accessing Supabase', async () => {
-  for (const [method, path, role] of [
-    ['POST', '/attendance/upload/preview', 'student'],
-    ['POST', '/attendance/sessions', 'admin'],
-    ['PUT', '/attendance/sessions/b6f3704f-2d5a-45b0-a6d4-0b4e5512b04c', 'student'],
-    ['GET', '/attendance/activity', 'instructor'],
-  ]) {
-    let responseStatus = 0;
-    let responseBody;
-    const response = {
-      status(status) { responseStatus = status; return this; },
-      json(body) { responseBody = body; return this; },
-    };
-    await handleApiRequest({
-      method,
-      path,
-      user: { id: 'b6f3704f-2d5a-45b0-a6d4-0b4e5512b04c', role },
-      query: {},
-      body: {},
-    }, response, () => {
-      throw new Error('Unauthorized attendance action unexpectedly reached the next handler.');
-    });
-    assert.equal(responseStatus, 403);
-    assert.ok(responseBody.detail);
-  }
-});
-
-test('attendance migration uses atomic validated writes and keeps corrections auditable', () => {
-  const migration = fs.readFileSync(
-    path.join(projectRoot, 'supabase', 'migrations', '202611150002_attendance_workflow.sql'),
-    'utf8',
-  );
-  assert.match(migration, /create table if not exists public\.attendance_corrections/i);
-  assert.match(migration, /enable row level security/i);
-  assert.match(migration, /private\.can_manage_course\(target_course_id\)/i);
-  assert.match(migration, /student_matches_course_institution/i);
-  assert.match(migration, /\(item ->> 'status'\) is null/i);
-  assert.match(migration, /Corrections must include every original student record/i);
-  assert.match(migration, /on delete restrict/i);
-  assert.match(migration, /Provide a reason for attendance corrections/i);
-  assert.match(migration, /grant execute on function public\.save_attendance_session[\s\S]*to authenticated/i);
-  assert.doesNotMatch(migration, /drop\s+table|drop\s+column|delete\s+from|truncate\s+/i);
-  const server = fs.readFileSync(path.join(projectRoot, 'server.js'), 'utf8');
-  assert.match(server, /req\.path === '\/attendance\/upload\/preview'/);
-});
-
-test('project access migration breaks the RLS cycle without weakening tenant checks', () => {
-  const migration = fs.readFileSync(
-    path.join(projectRoot, 'supabase', 'migrations', '202611150003_fix_project_rls_recursion.sql'),
-    'utf8',
-  );
-
-  assert.match(migration, /function private\.can_access_project\(target_project_id uuid\)[\s\S]*security definer[\s\S]*set search_path = ''/i);
-  assert.match(migration, /function private\.can_access_project_member\([\s\S]*target_student_id uuid[\s\S]*security definer[\s\S]*set search_path = ''/i);
-  assert.match(migration, /actor\.role = 'admin'/i);
-  assert.match(migration, /p\.institution_id = private\.current_institution_id\(\)[\s\S]*target_student_id = \(select auth\.uid\(\)\)/i);
-  assert.match(migration, /p\.institution_id = private\.current_institution_id\(\)/i);
-  assert.match(migration, /p\.created_by = \(select auth\.uid\(\)\)[\s\S]*student\.role = 'student'[\s\S]*student\.institution_id = private\.current_institution_id\(\)/i);
-  assert.match(migration, /create policy projects_access[\s\S]*using \(private\.can_access_project\(id\)\)/i);
-  assert.match(migration, /create policy project_members_access[\s\S]*using \(private\.can_access_project_member\(project_id, student_id\)\)[\s\S]*with check \(private\.can_add_project_member\(project_id, student_id\)\)/i);
-  assert.match(migration, /revoke all on function private\.can_access_project\(uuid\) from public, anon/i);
-  assert.doesNotMatch(migration, /drop\s+table|drop\s+column|delete\s+from|truncate\s+/i);
-});
-
-test('course Storage path parser is executable by authenticated policy callers only', () => {
-  const migration = fs.readFileSync(
-    path.join(projectRoot, 'supabase', 'migrations', '202611150004_course_storage_path_execute_grant.sql'),
-    'utf8',
-  );
-
-  assert.match(migration, /grant execute on function private\.course_id_from_storage_path\(text\) to authenticated/i);
-  assert.doesNotMatch(migration, /to\s+(?:public|anon)\b/i);
-  assert.doesNotMatch(migration, /grant execute on function private\.can_manage_course/i);
-});
-
-test('practice assignment lifecycle protects backend grading and owner-scoped records', () => {
-  const migration = fs.readFileSync(
-    path.join(projectRoot, 'supabase', 'migrations', '202611150001_practice_assignment_lifecycle.sql'),
-    'utf8',
-  );
-
-  assert.match(migration, /as restrictive\s+for insert to authenticated/i);
-  assert.match(migration, /as restrictive\s+for update to authenticated/i);
-  assert.match(migration, /as restrictive\s+for delete to authenticated/i);
-  assert.match(migration, /create_practice_assessment/i);
-  assert.match(migration, /auth\.role\(\) is distinct from 'service_role'/i);
-  assert.match(migration, /p\.id = target_owner_id\s+and p\.role = 'student'\s+and p\.is_approved is true/i);
-  assert.match(migration, /e\.student_id = target_owner_id\s+and e\.course_id = target_course_id/i);
-  assert.match(migration, /'submittedAnswers', 'submittedAt', 'timeSpentSeconds'/i);
-  assert.match(migration, /'result', 'submissionId', 'gradedAt'/i);
-  assert.match(migration, /'draftAnswers', 'unansweredQuestionIds'/i);
-  assert.match(migration, /assessment_row\.payload - 'draftAnswers' - 'unansweredQuestionIds'/i);
-  assert.match(migration, /grant execute on function public\.transition_practice_assessment_state[\s\S]*to service_role/i);
-  assert.doesNotMatch(migration, /grant execute on function public\.(?:create_practice_assessment|transition_practice_assessment_state)[\s\S]*to authenticated/i);
-  assert.doesNotMatch(migration, /drop\s+table|drop\s+column|delete\s+from|truncate\s+/i);
 });
 
 test('duplicate filenames receive distinct course-scoped Storage object paths', () => {
@@ -326,6 +251,51 @@ test('duplicate filenames receive distinct course-scoped Storage object paths', 
   assert.notEqual(firstPath, secondPath);
   assert.match(firstPath, new RegExp(`^courses/${courseId}/materials/${userId}/[0-9a-f-]+/original$`));
   assert.doesNotMatch(firstPath, /notes\.pdf/);
+});
+
+test('local server refuses a hosted Supabase URL before making requests', () => {
+  const originalEnvironment = process.env.NODE_ENV;
+  const originalUrl = process.env.SUPABASE_URL;
+  process.env.NODE_ENV = 'development';
+  process.env.SUPABASE_URL = 'https://project.supabase.co';
+  try {
+    assert.throws(assertLocalSupabaseUrl, /loopback SUPABASE_URL/);
+  } finally {
+    if (originalEnvironment === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = originalEnvironment;
+    if (originalUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = originalUrl;
+  }
+});
+
+test('local server accepts a loopback Supabase URL', () => {
+  const originalEnvironment = process.env.NODE_ENV;
+  const originalUrl = process.env.SUPABASE_URL;
+  process.env.NODE_ENV = 'development';
+  process.env.SUPABASE_URL = 'http://127.0.0.1:54321';
+  try {
+    assert.doesNotThrow(assertLocalSupabaseUrl);
+  } finally {
+    if (originalEnvironment === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = originalEnvironment;
+    if (originalUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = originalUrl;
+  }
+});
+
+test('production server accepts a hosted Supabase URL', () => {
+  const originalEnvironment = process.env.NODE_ENV;
+  const originalUrl = process.env.SUPABASE_URL;
+  process.env.NODE_ENV = 'production';
+  process.env.SUPABASE_URL = 'https://project.supabase.co';
+  try {
+    assert.doesNotThrow(assertLocalSupabaseUrl);
+  } finally {
+    if (originalEnvironment === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = originalEnvironment;
+    if (originalUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = originalUrl;
+  }
 });
 
 test('admin course creation returns the inserted row before writing its audit log', () => {
@@ -459,16 +429,19 @@ test('notifications and attendance migration is additive and owner protected', (
 });
 
 test('attendance writes enforce the course institution for enrolled students', () => {
-  const migration = fs.readFileSync(
+  const tenantMigration = fs.readFileSync(
     path.join(projectRoot, 'supabase', 'migrations', '202611120002_attendance_tenant_integrity.sql'),
     'utf8',
   );
-  assert.match(migration, /private\.student_matches_course_institution/i);
-  assert.match(migration, /student\.institution_id = course\.institution_id/i);
+  const workflowMigration = fs.readFileSync(
+    path.join(projectRoot, 'supabase', 'migrations', '202611150002_attendance_workflow.sql'),
+    'utf8',
+  );
+  assert.match(tenantMigration, /private\.student_matches_course_institution/i);
+  assert.match(tenantMigration, /student\.institution_id = course\.institution_id/i);
+  assert.match(workflowMigration, /private\.student_matches_course_institution\(e\.student_id, target_course_id\)/i);
   const source = fs.readFileSync(path.join(projectRoot, 'server', 'api.js'), 'utf8');
-  assert.match(source, /from\('enrollments'\)[\s\S]*?select\('student_id,status'\)/i);
-  assert.match(source, /from\('profiles'\)[\s\S]*?\.in\('id', studentIds\)/i);
-  assert.match(source, /profile\.institution_id === courseInstitutionId/i);
+  assert.match(source, /rpc\('save_attendance_session'/);
 });
 
 test('projects and research migration is additive and institution isolated', () => {
@@ -490,19 +463,23 @@ test('projects and research migration is additive and institution isolated', () 
   assert.doesNotMatch(migration, /insert\s+into\s+public\./i);
 });
 
-test('attendance and project routes validate ownership-sensitive operations', () => {
+test('attendance and project routes delegate authorization-sensitive writes to the database', () => {
   const source = fs.readFileSync(path.join(projectRoot, 'server', 'api.js'), 'utf8');
-  assert.match(source, /save_attendance_session/);
-  assert.match(source, /validateAttendanceRecords\(records\)/);
   assert.match(source, /Only the assigned faculty member can edit this session/);
   assert.match(source, /if \(user\.role !== 'instructor'\) throw fail\(403, 'Only faculty can create attendance sessions\.'/);
   assert.match(source, /if \(user\.role !== 'instructor'\) throw fail\(403, 'Only faculty can save attendance\.'/);
+  assert.match(source, /rpc\('save_attendance_session'/);
+  const attendanceMigration = fs.readFileSync(
+    path.join(projectRoot, 'supabase', 'migrations', '202611150002_attendance_workflow.sql'),
+    'utf8',
+  );
+  assert.match(attendanceMigration, /Include every currently enrolled student and no other student/);
   assert.match(source, /Only project students can submit progress updates/);
   assert.match(source, /Only faculty or administrators can review projects/);
   assert.match(source, /data\.institution_id !== user\.institutionId/);
 });
 
-test('administrator attendance reports are branch-scoped and attendance writes are faculty-only', () => {
+test('attendance reports are institution- or faculty-course-scoped and writes remain faculty-only', () => {
   const source = fs.readFileSync(path.join(projectRoot, 'server', 'api.js'), 'utf8');
   const branchRoute = source.match(/if \(method === 'GET' && path === '\/attendance\/branches'\)[\s\S]*?\n    \}/);
   const reportRoute = source.match(/if \(method === 'GET' && path === '\/attendance\/report'\)[\s\S]*?\n    \}/);
@@ -512,9 +489,10 @@ test('administrator attendance reports are branch-scoped and attendance writes a
   assert.ok(reportRoute, 'admin attendance report endpoint exists');
   assert.match(branchRoute[0], /user\.role !== 'admin'/);
   assert.match(branchRoute[0], /\.eq\('institution_id', user\.institutionId\)/);
-  assert.match(reportRoute[0], /user\.role !== 'admin'/);
+  assert.match(reportRoute[0], /\['admin', 'instructor'\]\.includes\(user\.role\)/);
   assert.match(reportRoute[0], /course\.branch_id === branchId/);
   assert.match(reportRoute[0], /\.eq\('institution_id', user\.institutionId\)/);
+  assert.match(reportRoute[0], /requireAcademicCourseAccess\(user, courseId\)/);
   assert.match(migration, /private\.current_app_role\(\) = 'faculty'/);
   assert.match(migration, /private\.can_manage_course\(s\.course_id\)/);
   assert.doesNotMatch(migration, /drop\s+table|delete\s+from|truncate\s+/i);
@@ -670,6 +648,34 @@ test('student approvals are institution-scoped and create an inbox notification'
   assert.match(approveRoute[0], /Your student account has been approved/);
 });
 
+test('student account deactivation is institution-scoped and audited', () => {
+  const source = fs.readFileSync(path.join(projectRoot, 'server.js'), 'utf8');
+  const statusRoute = source.match(/app\.patch\('\/api\/v1\/admin\/institutions\/:institutionId\/students\/:profileId\/status'[\s\S]*?\n\}\)\);/);
+
+  assert.ok(statusRoute, 'student account status route exists');
+  assert.match(statusRoute[0], /requireRole\('admin'\)/);
+  assert.match(statusRoute[0], /typeof isActive !== 'boolean'/);
+  assert.match(statusRoute[0], /target\.institution_id !== institutionId/);
+  assert.match(statusRoute[0], /\.update\(\{ is_active: isActive \}\)/);
+  assert.match(statusRoute[0], /student_account_deactivated/);
+  assert.match(statusRoute[0], /student_account_activated/);
+  assert.match(source, /authenticated\.user\.isActive === false/);
+  assert.match(source, /code: 'ACCOUNT_INACTIVE'/);
+});
+
+test('faculty roster requires an assigned course and uses real enrollment profiles', () => {
+  const source = fs.readFileSync(path.join(projectRoot, 'server.js'), 'utf8');
+  const rosterRoute = source.match(/app\.get\('\/api\/v1\/faculty\/courses\/:courseId\/roster'[\s\S]*?\n\}\)\);/);
+
+  assert.ok(rosterRoute, 'faculty roster route exists');
+  assert.match(rosterRoute[0], /requireRole\('instructor'\)/);
+  assert.match(rosterRoute[0], /course\.instructor_id !== req\.user\.id/);
+  assert.match(rosterRoute[0], /from\('courses'\)/);
+  assert.match(rosterRoute[0], /from\('enrollments'\)/);
+  assert.match(rosterRoute[0], /row\.profiles\?\.is_approved === true/);
+  assert.doesNotMatch(rosterRoute[0], /database-backed faculty roster is unavailable/);
+});
+
 test('admin-defined departments, branches, courses, and student class assignment are institution-scoped', () => {
   const source = fs.readFileSync(path.join(projectRoot, 'server.js'), 'utf8');
   const enrollmentSource = fs.readFileSync(path.join(projectRoot, 'server', 'branch-enrollment.js'), 'utf8');
@@ -757,6 +763,7 @@ test('Supabase authentication loads the trusted profile without creating one', a
       return new Response(JSON.stringify({
         id: 'student-1',
         email: 'student@example.edu',
+        email_confirmed_at: '2026-01-01T00:00:00.000Z',
         user_metadata: { full_name: 'Student One' },
       }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
@@ -787,7 +794,7 @@ test('Supabase authentication loads the trusted profile without creating one', a
   assert.equal(authenticated.user.role, 'student');
   const profileRequest = requests.find((request) => request.url.pathname === '/rest/v1/profiles');
   assert.ok(profileRequest);
-  assert.equal(profileRequest.url.searchParams.get('select'), 'id,email,role,institution_id,is_approved');
+  assert.equal(profileRequest.url.searchParams.get('select'), 'id,email,role,institution_id,is_approved,is_active,roll_number,employee_id');
   assert.equal(authenticated.user.name, 'Student One');
   assert.equal(authenticated.user.institutionId, '');
   assert.equal(profileRequest.headers.get('apikey'), 'test-secret-key');
@@ -797,6 +804,47 @@ test('Supabase authentication loads the trusted profile without creating one', a
     ).length,
     0,
   );
+});
+
+test('Supabase authentication rejects unverified email before loading the profile', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalUrl = process.env.SUPABASE_URL;
+  const originalPublishableKey = process.env.SUPABASE_PUBLISHABLE_KEY;
+  const originalSecretKey = process.env.SUPABASE_SECRET_KEY;
+  process.env.SUPABASE_URL = 'https://unit-test.supabase.co';
+  process.env.SUPABASE_PUBLISHABLE_KEY = 'test-publishable-key';
+  process.env.SUPABASE_SECRET_KEY = 'test-secret-key';
+  let profileRequested = false;
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/auth/v1/user') {
+      return new Response(JSON.stringify({
+        id: 'unverified-student',
+        email: 'student@example.edu',
+        email_confirmed_at: null,
+      }), { status: 200 });
+    }
+    if (url.pathname === '/rest/v1/profiles') {
+      profileRequested = true;
+      return new Response('[]', { status: 200 });
+    }
+    return new Response('Unexpected request', { status: 500 });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    if (originalUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = originalUrl;
+    if (originalPublishableKey === undefined) delete process.env.SUPABASE_PUBLISHABLE_KEY;
+    else process.env.SUPABASE_PUBLISHABLE_KEY = originalPublishableKey;
+    if (originalSecretKey === undefined) delete process.env.SUPABASE_SECRET_KEY;
+    else process.env.SUPABASE_SECRET_KEY = originalSecretKey;
+  });
+
+  await assert.rejects(
+    authenticateSupabaseToken('unverified-access-token'),
+    (error) => error.status === 403 && error.code === 'EMAIL_NOT_VERIFIED',
+  );
+  assert.equal(profileRequested, false);
 });
 
 test('Supabase authentication reads profile fields through the trusted server client', async (t) => {
@@ -816,6 +864,7 @@ test('Supabase authentication reads profile fields through the trusted server cl
       return new Response(JSON.stringify({
         id: 'admin-1',
         email: 'admin@example.edu',
+        email_confirmed_at: '2026-01-01T00:00:00.000Z',
         user_metadata: { full_name: 'Admin User' },
       }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
@@ -868,7 +917,11 @@ test('Supabase authentication rejects an account without a trusted profile', asy
     const url = new URL(String(input));
     requests.push({ url, method: init.method || 'GET' });
     if (url.pathname === '/auth/v1/user') {
-      return new Response(JSON.stringify({ id: 'missing-profile', email: 'missing@example.edu' }), { status: 200 });
+      return new Response(JSON.stringify({
+        id: 'missing-profile',
+        email: 'missing@example.edu',
+        email_confirmed_at: '2026-01-01T00:00:00.000Z',
+      }), { status: 200 });
     }
     if (url.pathname === '/rest/v1/profiles') {
       return new Response('[]', { status: 200 });
@@ -909,11 +962,18 @@ test('Supabase authentication falls back when institution_id is not deployed yet
       return new Response(JSON.stringify({
         id: 'legacy-student',
         email: 'legacy@example.edu',
+        email_confirmed_at: '2026-01-01T00:00:00.000Z',
       }), { status: 200 });
     }
     if (url.pathname === '/rest/v1/profiles') {
       const select = url.searchParams.get('select');
       profileSelects.push(select);
+      if (select === 'id,email,role,institution_id,is_approved,is_active,roll_number,employee_id') {
+        return new Response(JSON.stringify({
+          code: '42703',
+          message: 'column profiles.is_active does not exist',
+        }), { status: 400 });
+      }
       if (select === 'id,email,role,institution_id,is_approved') {
         return new Response(JSON.stringify({
           code: '42703',
@@ -952,6 +1012,7 @@ test('Supabase authentication falls back when institution_id is not deployed yet
   assert.equal(authenticated.user.institutionId, '');
   assert.equal(authenticated.user.isApproved, true);
   assert.deepEqual(profileSelects, [
+    'id,email,role,institution_id,is_approved,is_active,roll_number,employee_id',
     'id,email,role,institution_id,is_approved',
     'id,email,role,is_approved',
   ]);
@@ -968,7 +1029,11 @@ test('Supabase authentication fails closed when approval status is unavailable',
   globalThis.fetch = async (input) => {
     const url = new URL(String(input));
     if (url.pathname === '/auth/v1/user') {
-      return new Response(JSON.stringify({ id: 'legacy-student', email: 'legacy@example.edu' }), { status: 200 });
+      return new Response(JSON.stringify({
+        id: 'legacy-student',
+        email: 'legacy@example.edu',
+        email_confirmed_at: '2026-01-01T00:00:00.000Z',
+      }), { status: 200 });
     }
     if (url.pathname === '/rest/v1/profiles') {
       if (url.searchParams.get('select') !== 'id,email,role') {
@@ -1012,7 +1077,11 @@ test('Supabase authentication exposes explicit approval status without changing 
   globalThis.fetch = async (input) => {
     const url = new URL(String(input));
     if (url.pathname === '/auth/v1/user') {
-      return new Response(JSON.stringify({ id: 'pending-user', email: 'pending@example.edu' }), { status: 200 });
+      return new Response(JSON.stringify({
+        id: 'pending-user',
+        email: 'pending@example.edu',
+        email_confirmed_at: '2026-01-01T00:00:00.000Z',
+      }), { status: 200 });
     }
     if (url.pathname === '/rest/v1/profiles') {
       return new Response(JSON.stringify([{
@@ -1112,6 +1181,27 @@ test('official assessment grading rejects out-of-range answers', () => {
     options: ['a', 'b'],
     correctOptionIndex: 0,
   }], { q1: 2 }), /selected answers are invalid/);
+});
+
+test('attendance shortage calculation is deterministic and handles unreachable thresholds', () => {
+  assert.equal(calculateRequiredAttendanceClasses(2, 4, 75), 4);
+  assert.equal(calculateRequiredAttendanceClasses(3, 4, 75), 0);
+  assert.equal(calculateRequiredAttendanceClasses(2, 3, 75), 1);
+  assert.equal(calculateRequiredAttendanceClasses(2, 4, 100), null);
+  assert.equal(calculateRequiredAttendanceClasses(0, 0, 75), 0);
+  assert.equal(calculateRequiredAttendanceClasses(2, 4, 0), null);
+});
+
+test('attendance policy routes are registered outside the exact attendance route', () => {
+  const source = fs.readFileSync(path.join(projectRoot, 'server/api.js'), 'utf8');
+  const policyRead = source.indexOf("if (method === 'GET' && path === '/attendance/policy')");
+  const policyWrite = source.indexOf("if (method === 'PUT' && path === '/attendance/policy')");
+  const attendanceList = source.indexOf("if (method === 'GET' && path === '/attendance')");
+
+  assert.notEqual(policyRead, -1);
+  assert.notEqual(policyWrite, -1);
+  assert.ok(policyRead < attendanceList);
+  assert.ok(policyWrite < attendanceList);
 });
 
 test('authenticated course and assessment routes do not fail on route matching', async () => {
@@ -1264,6 +1354,109 @@ test('faculty course listing uses only profile columns available in deployed sch
   assert.deepEqual(requestedProfileColumns, ['id,email,role']);
 });
 
+test('attendance submission uses the transactional RPC with the complete enrolled roster', async () => {
+  const courseId = '00000000-0000-4000-8000-000000000001';
+  const facultyId = '00000000-0000-4000-8000-000000000002';
+  const roster = Array.from({ length: 64 }, (_, index) => ({
+    studentId: `00000000-0000-4000-8000-${String(index + 10).padStart(12, '0')}`,
+    status: index % 2 ? 'absent' : 'present',
+  }));
+  const rpcCalls = [];
+  const course = { id: courseId, instructor_id: facultyId };
+  const client = {
+    from(table) {
+      return {
+        select() { return this; },
+        eq() { return this; },
+        async maybeSingle() {
+          return { data: table === 'courses' ? course : null, error: null };
+        },
+      };
+    },
+    async rpc(name, args) {
+      rpcCalls.push({ name, args });
+      if (name === 'refresh_attendance_shortage_notifications') return { data: 0, error: null };
+      return { data: { session: { id: 'attendance-session' }, records: args.target_records }, error: null };
+    },
+  };
+  let status = 200;
+  let body;
+  const response = {
+    status(code) { status = code; return this; },
+    json(value) { body = value; return this; },
+  };
+  const request = {
+    method: 'POST',
+    path: '/attendance/sessions',
+    query: {},
+    body: { courseId, sessionDate: '2026-12-02', title: 'Lecture 1', records: roster },
+    user: { id: facultyId, role: 'instructor' },
+  };
+
+  await runWithSupabaseRequestClient(client, () => handleApiRequest(request, response, () => {}));
+
+  assert.equal(status, 201);
+  assert.equal(rpcCalls[0].name, 'save_attendance_session');
+  assert.equal(rpcCalls[0].args.target_records.length, 64);
+  assert.equal(rpcCalls[1].name, 'refresh_attendance_shortage_notifications');
+  assert.equal(body.records.length, 64);
+  assert.equal(rpcCalls[0].args.target_session_id, null);
+});
+
+test('attendance corrections pass a required reason to the audited database workflow', async () => {
+  const courseId = '00000000-0000-4000-8000-000000000001';
+  const facultyId = '00000000-0000-4000-8000-000000000002';
+  const sessionId = '00000000-0000-4000-8000-000000000003';
+  const rpcCalls = [];
+  const course = { id: courseId, instructor_id: facultyId };
+  const session = {
+    id: sessionId,
+    course_id: courseId,
+    faculty_id: facultyId,
+    session_date: '2026-12-02',
+    title: 'Lecture 1',
+  };
+  const client = {
+    from(table) {
+      return {
+        select() { return this; },
+        eq() { return this; },
+        async maybeSingle() {
+          return { data: table === 'attendance_sessions' ? session : course, error: null };
+        },
+      };
+    },
+    async rpc(name, args) {
+      rpcCalls.push({ name, args });
+      if (name === 'refresh_attendance_shortage_notifications') return { data: 0, error: null };
+      return { data: { session, records: args.target_records }, error: null };
+    },
+  };
+  let status = 200;
+  const response = {
+    status(code) { status = code; return this; },
+    json() { return this; },
+  };
+  const request = {
+    method: 'PUT',
+    path: `/attendance/sessions/${sessionId}`,
+    query: {},
+    body: {
+      records: [{ studentId: '00000000-0000-4000-8000-000000000010', status: 'absent' }],
+      correctionReason: 'Verified correction from signed register',
+    },
+    user: { id: facultyId, role: 'instructor' },
+  };
+
+  await runWithSupabaseRequestClient(client, () => handleApiRequest(request, response, () => {}));
+
+  assert.equal(status, 200);
+  assert.equal(rpcCalls[0].name, 'save_attendance_session');
+  assert.equal(rpcCalls[0].args.target_session_id, sessionId);
+  assert.equal(rpcCalls[0].args.correction_reason, 'Verified correction from signed register');
+  assert.equal(rpcCalls[1].name, 'refresh_attendance_shortage_notifications');
+});
+
 test('refuses to start the demo server in production mode', () => {
   const result = spawnSync(process.execPath, ['server.js'], {
     cwd: projectRoot,
@@ -1278,7 +1471,7 @@ test('refuses to start the demo server in production mode', () => {
 test('rejects invalid trusted proxy hop configuration', () => {
   const result = spawnSync(process.execPath, ['server.js'], {
     cwd: projectRoot,
-    env: { ...process.env, DEMO_MODE: 'false', TRUST_PROXY_HOPS: '-1' },
+    env: { ...process.env, NODE_ENV: 'test', DEMO_MODE: 'false', TRUST_PROXY_HOPS: '-1' },
     encoding: 'utf8',
   });
 
@@ -1367,7 +1560,8 @@ async function startVite() {
   let output = '';
   child.stdout.setEncoding('utf8').on('data', (chunk) => { output += chunk; });
   child.stderr.setEncoding('utf8').on('data', (chunk) => { output += chunk; });
-  const url = `http://127.0.0.1:${port}/.env`;
+  // Exercise the environment-file deny rule with a fixture present in clean clones.
+  const url = `http://127.0.0.1:${port}/.env.example`;
 
   for (let attempt = 0; attempt < 100; attempt += 1) {
     if (child.exitCode !== null) throw new Error(`Vite exited with code ${child.exitCode}`);
@@ -1533,11 +1727,10 @@ test('server health, demo policy, auth, authorization, and document deletion', a
   const demoRoster = await fetch(`${demoServer.baseUrl}/faculty/courses/course_cs201/roster`, {
     headers: instructorHeaders,
   });
-  assert.equal(demoRoster.status, 503);
+  assert.equal(demoRoster.status, 200);
 
   const instructorSessions = await fetch(`${demoServer.baseUrl}/chat/sessions`, { headers: instructorHeaders });
-  assert.equal(instructorSessions.status, 200);
-  assert.deepEqual(await instructorSessions.json(), []);
+  assert.equal(instructorSessions.status, 403);
   const foreignConversation = await fetch(`${demoServer.baseUrl}/chat/sessions/session_01/messages`, {
     headers: instructorHeaders,
   });

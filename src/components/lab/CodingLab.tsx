@@ -30,7 +30,7 @@ interface CodingLabProps {
 export const CodingLab: React.FC<CodingLabProps> = ({ onNavigate }) => {
   const [problems, setProblems] = useState<CodingProblem[]>([]);
   const [selectedProblemId, setSelectedProblemId] = useState<string>('prob_avl_rot');
-  const [language, setLanguage] = useState<'python' | 'javascript'>('python');
+  const [language, setLanguage] = useState<'python' | 'javascript' | 'java' | 'cpp' | 'c'>('python');
   const [userCode, setUserCode] = useState<string>('');
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [isLoadingProblems, setIsLoadingProblems] = useState<boolean>(true);
@@ -323,6 +323,30 @@ export const CodingLab: React.FC<CodingLabProps> = ({ onNavigate }) => {
                 >
                   JavaScript
                 </button>
+                <button
+                  onClick={() => setLanguage('java')}
+                  className={`px-2.5 py-1 rounded cursor-pointer font-mono ${
+                    language === 'java' ? 'bg-[#4338CA] text-white font-semibold' : 'text-slate-400'
+                  }`}
+                >
+                  Java
+                </button>
+                <button
+                  onClick={() => setLanguage('cpp')}
+                  className={`px-2.5 py-1 rounded cursor-pointer font-mono ${
+                    language === 'cpp' ? 'bg-[#4338CA] text-white font-semibold' : 'text-slate-400'
+                  }`}
+                >
+                  C++
+                </button>
+                <button
+                  onClick={() => setLanguage('c')}
+                  className={`px-2.5 py-1 rounded cursor-pointer font-mono ${
+                    language === 'c' ? 'bg-[#4338CA] text-white font-semibold' : 'text-slate-400'
+                  }`}
+                >
+                  C
+                </button>
               </div>
             </div>
 
@@ -461,7 +485,7 @@ export const CodingLab: React.FC<CodingLabProps> = ({ onNavigate }) => {
                   </div>
                 ) : (
                   <div className="text-center py-8 text-xs text-[#64748B]">
-                    Click <strong className="text-[#0F172A]">"Run Tests"</strong> above to execute your solution against test cases in the sandbox.
+                    Your code is not executed. Submissions are saved while secure execution is unavailable.
                   </div>
                 )
               ) : (

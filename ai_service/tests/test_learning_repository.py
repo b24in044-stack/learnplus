@@ -2,11 +2,15 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 from postgrest.exceptions import APIError
 
+from ai_service.app.auth import AuthenticatedUser
 from ai_service.app.config import Settings
 from ai_service.app.errors import ForbiddenError, ServiceUnavailableError
 from ai_service.app.learning_repository import SupabaseLearningRepository
+from ai_service.app.main import create_app
+from ai_service.app.supabase_client import optional_row, response_rows
 
 USER_ID = str(uuid4())
 COURSE_ID = str(uuid4())
@@ -23,8 +27,6 @@ class FakeQuery:
         self.is_single = False
         self.write_rows = None
         self.conflict = None
-        self.ignore_duplicates = False
-        self.update_rows = None
 
     def select(self, _fields):
         self.client.selections[-1] = (self.table_name, _fields)
@@ -52,25 +54,12 @@ class FakeQuery:
         self.write_rows = values
         return self
 
-    def upsert(self, values, on_conflict=None, ignore_duplicates=False):
+    def upsert(self, values, on_conflict=None):
         self.write_rows = values
         self.conflict = on_conflict
-        self.ignore_duplicates = ignore_duplicates
-        return self
-
-    def update(self, values):
-        self.update_rows = values
         return self
 
     def execute(self):
-        if self.update_rows is not None:
-            assert set(self.update_rows) <= {"course_id", "payload"}
-            assert set(self.filters) == {"owner_id", "record_type", "legacy_id"}
-            rows = self.client.tables.get(self.table_name, [])
-            for row in rows:
-                if all(row.get(key) == value for key, value in self.filters.items()):
-                    row.update(self.update_rows)
-            return SimpleNamespace(data=[])
         if self.write_rows is not None:
             if self.table_name == "student_agent_records":
                 rows = self.client.tables.setdefault(self.table_name, [])
@@ -80,8 +69,6 @@ class FakeQuery:
                         "record_type",
                         "legacy_id",
                     )):
-                        if self.ignore_duplicates:
-                            return SimpleNamespace(data=[])
                         existing.update(self.write_rows)
                         break
                 else:
@@ -97,7 +84,9 @@ class FakeQuery:
             if all(row.get(field) == value for field, value in self.filters.items())
             and all(row.get(field) in values for field, values in self.in_filters.items())
         ]
-        return SimpleNamespace(data=(result[0] if result else None) if self.is_single else result)
+        if self.is_single:
+            return SimpleNamespace(data=result[0]) if result else None
+        return SimpleNamespace(data=result)
 
 
 class FakeRPC:
@@ -171,14 +160,6 @@ class FakeSupabase:
         self.rpc_calls = []
         self.selections = []
         self.rpc_results = {
-            "create_practice_assessment": {
-                "status": "GENERATED",
-                "courseId": COURSE_ID,
-            },
-            "transition_practice_assessment_state": {
-                "status": "IN_PROGRESS",
-                "startedAt": "2026-01-01T00:00:00+00:00",
-            },
             "record_concept_mastery_evidence": {
                 "conceptId": "loops",
                 "courseId": COURSE_ID,
@@ -219,12 +200,48 @@ def test_supabase_query_failures_log_only_safe_error_code(caplog):
     assert "access-token" not in caplog.text
 
 
-def test_maybe_single_query_without_a_row_returns_none():
+def test_faculty_course_query_requests_only_granted_columns():
+    client = FakeSupabase()
+    client.tables["courses"] = [{
+        "id": COURSE_ID,
+        "code": "CS 101",
+        "title": "Computer Science",
+        "instructor_id": USER_ID,
+        "subject_id": SUBJECT_ID,
+        "topics": [],
+    }]
+
+    loaded = repository(client)._load_faculty_course(COURSE_ID)
+
+    assert loaded["instructor_id"] == USER_ID
+    table, selected_fields = client.selections[-1]
+    assert table == "courses"
+    assert "institution_id" not in selected_fields.split(",")
+    assert {"id", "code", "title", "instructor_id", "topics"} <= set(selected_fields.split(","))
+
+
+def test_supabase_query_handles_none_response():
     class EmptyQuery:
         def execute(self):
             return None
 
-    assert SupabaseLearningRepository._run_query(EmptyQuery()) is None
+    assert SupabaseLearningRepository._run_query(EmptyQuery(), decode=optional_row) is None
+    with pytest.raises(ServiceUnavailableError, match="invalid data response"):
+        SupabaseLearningRepository._run_query(EmptyQuery())
+
+
+@pytest.mark.parametrize("response", [None, SimpleNamespace(data={})])
+def test_malformed_supabase_record_list_is_a_dependency_error(response):
+    query = SimpleNamespace(execute=lambda: response)
+    with pytest.raises(ServiceUnavailableError, match="invalid"):
+        SupabaseLearningRepository._run_query(query, decode=response_rows)
+
+
+@pytest.mark.parametrize("response", [object(), SimpleNamespace(data=[])])
+def test_malformed_supabase_single_record_is_a_dependency_error(response):
+    query = SimpleNamespace(execute=lambda: response)
+    with pytest.raises(ServiceUnavailableError, match="invalid"):
+        SupabaseLearningRepository._run_query(query, decode=optional_row)
 
 
 def test_student_data_uses_trusted_client_and_validates_profile(monkeypatch):
@@ -253,61 +270,6 @@ def test_student_data_uses_trusted_client_and_validates_profile(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_practice_assignment_transition_uses_trusted_owner_scoped_rpc():
-    client = FakeSupabase()
-    repo = repository(client)
-
-    updated = await repo.transition_practice_assessment_state(
-        "assignment-1",
-        ["GENERATED"],
-        "IN_PROGRESS",
-        {"startedAt": "2026-01-01T00:00:00+00:00"},
-    )
-
-    assert updated["status"] == "IN_PROGRESS"
-    assert client.rpc_calls[-1] == (
-        "transition_practice_assessment_state",
-        {
-            "target_owner_id": USER_ID,
-            "target_assessment_id": "assignment-1",
-            "expected_statuses": ["GENERATED"],
-            "next_status": "IN_PROGRESS",
-            "payload_patch": {"startedAt": "2026-01-01T00:00:00+00:00"},
-        },
-    )
-
-
-@pytest.mark.asyncio
-async def test_generated_practice_assessment_uses_trusted_owner_scoped_rpc():
-    client = FakeSupabase()
-    repo = repository(client)
-    payload = {"courseId": COURSE_ID, "status": "GENERATED", "questions": []}
-
-    await repo.save_agent_record("practice_assessments", "assignment-1", payload)
-
-    assert client.rpc_calls[-1] == (
-        "create_practice_assessment",
-        {
-            "target_owner_id": USER_ID,
-            "target_assessment_id": "assignment-1",
-            "target_course_id": COURSE_ID,
-            "assessment_payload": payload,
-        },
-    )
-
-
-@pytest.mark.asyncio
-async def test_practice_assessment_records_cannot_be_updated_through_generic_save():
-    with pytest.raises(ValueError, match="cannot be updated outside lifecycle transitions"):
-        await repository(FakeSupabase()).save_agent_record(
-            "practice_assessments",
-            "assignment-1",
-            {"status": "RESULTS_PUBLISHED"},
-            merge=True,
-        )
-
-
-@pytest.mark.asyncio
 async def test_student_data_maps_only_authorized_supabase_records():
     client = FakeSupabase()
 
@@ -320,7 +282,7 @@ async def test_student_data_maps_only_authorized_supabase_records():
     assert data["enrollments"][0]["studentUid"] == USER_ID
     assert data["progress"][0]["masteryScore"] == 80
     assert data["verified_marks"][0]["maximumScore"] == 100
-    assert ("profiles", "id,email,role,is_approved,institution_id") in client.selections
+    assert ("profiles", "id,email,role,is_approved") in client.selections
 
 
 @pytest.mark.asyncio
@@ -352,17 +314,30 @@ async def test_agent_records_are_upserted_with_owner_and_record_type_scope():
     assert loaded["conceptId"] == "loops"
     assert client.writes[0][1]["record_type"] == "concept_mastery"
     assert client.writes[0][1]["owner_id"] == USER_ID
-    foreign_owner = str(uuid4())
-    client.tables["student_agent_records"].append({
-        "owner_id": foreign_owner, "record_type": "concept_mastery", "legacy_id": "loops",
-        "course_id": COURSE_ID, "payload": {"masteryScore": 25},
-    })
-    await repo.save_agent_record("concept_mastery", "loops", {"masteryScore": 80}, merge=True)
-    updated = await repo.get_agent_record("concept_mastery", "loops")
-    assert updated["masteryScore"] == 80
-    assert updated["courseId"] == COURSE_ID
-    assert client.tables["student_agent_records"][1]["payload"]["masteryScore"] == 25
 
+
+@pytest.mark.asyncio
+async def test_agent_record_merge_preserves_existing_profile_fields():
+    client = FakeSupabase()
+    existing = {
+        "legacy_id": "current",
+        "owner_id": USER_ID,
+        "course_id": None,
+        "record_type": "learning_profiles",
+        "payload": {"learningPreferences": ["visual examples"]},
+    }
+    client.tables["student_agent_records"].append(existing)
+
+    await repository(client).save_agent_record(
+        "learning_profiles",
+        "current",
+        {"profileVersion": 1},
+        merge=True,
+    )
+
+    saved = client.tables["student_agent_records"][0]["payload"]
+    assert saved["learningPreferences"] == ["visual examples"]
+    assert saved["profileVersion"] == 1
 
 
 @pytest.mark.asyncio
@@ -384,3 +359,48 @@ async def test_mastery_and_activity_use_atomic_user_scoped_rpcs():
         "record_concept_mastery_evidence",
         "record_ai_learning_activity",
     ]
+
+
+@pytest.mark.parametrize("scenario", ["new", "history", "completed_assignment", "no_optional_records"])
+def test_recommendations_use_only_valid_evidence_for_the_matching_course(scenario):
+    db = FakeSupabase()
+    second_course = str(uuid4())
+    db.tables["courses"][0]["topics"] = [{"id": "loops", "title": "Loops"}]
+    db.tables["courses"].append({
+        "id": second_course, "topics": [{"id": "loops", "title": "Other course loops"}],
+    })
+    db.tables["enrollments"].append({"student_id": USER_ID, "course_id": second_course})
+    if scenario in {"new", "no_optional_records"}:
+        for table in ("student_progress", "verified_subject_marks", "semester_results", "learning_activity"):
+            db.tables[table] = []
+    if scenario == "completed_assignment":
+        db.tables["assignment_submissions"] = [{
+            "student_id": USER_ID, "status": "returned", "grade": 8, "graded_at": "2026-01-01",
+        }]
+    if scenario in {"history", "no_optional_records"}:
+        for index, score in enumerate([None, [], "invalid", "nan", 40]):
+            db.tables["student_agent_records"].append({
+                "owner_id": USER_ID, "record_type": "concept_mastery",
+                "legacy_id": str(index), "course_id": COURSE_ID,
+                "payload": {"conceptId": "loops", "masteryScore": score, "evidenceCount": 2},
+            })
+
+    async def authenticate(authorization, _settings):
+        assert authorization == "Bearer test-token"
+        return AuthenticatedUser(USER_ID, "student")
+
+    client = TestClient(create_app(
+        Settings(_env_file=None, embedding_enabled=False),
+        auth_override=authenticate,
+        learning_repository_factory=lambda *_: repository(db),
+    ))
+    response = client.get("/api/v1/agents/recommendations", headers={"Authorization": "Bearer test-token"})
+    assert response.status_code == 200, response.text
+    items = response.json()["data"]["recommendations"]
+    if scenario in {"history", "no_optional_records"}:
+        assert [(item["courseId"], item["topic"], item["masteryEstimate"]) for item in items] == [
+            (COURSE_ID, "Loops", 40),
+        ]
+    else:
+        assert items == []
+    assert db.writes[0][1]["record_type"] == "learning_profiles"

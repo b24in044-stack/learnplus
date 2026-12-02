@@ -32,6 +32,29 @@ def test_supabase_requires_url_and_publishable_key():
     ).supabase_is_configured is True
 
 
+def test_local_runtime_rejects_remote_supabase_and_accepts_loopback():
+    with pytest.raises(ValidationError, match="loopback"):
+        Settings(
+            _env_file=None,
+            app_environment="development",
+            supabase_url="https://project.supabase.co",
+        )
+
+    local = Settings(
+        _env_file=None,
+        app_environment="development",
+        supabase_url="http://127.0.0.1:54321",
+    )
+    assert local.supabase_url == "http://127.0.0.1:54321"
+
+    production = Settings(
+        _env_file=None,
+        APP_ENV="production",
+        supabase_url="https://project.supabase.co",
+    )
+    assert production.supabase_url == "https://project.supabase.co"
+
+
 def test_supabase_secret_key_is_accepted_as_server_key():
     settings = Settings(
         _env_file=None,

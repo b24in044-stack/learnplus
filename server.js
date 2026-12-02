@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { previewPilotRoster } from './server/pilot-roster.js';
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
@@ -9,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   authenticateSupabaseToken,
+  assertLocalSupabaseUrl,
   getAdminSupabaseClient,
   isSupabaseSchemaUnavailable,
   isSupabaseConfigured,
@@ -24,6 +26,8 @@ import {
   prepareCourseStudentEnrollments,
   saveBranchCourseEnrollments,
 } from './server/branch-enrollment.js';
+
+assertLocalSupabaseUrl();
 
 const app = express();
 const port = Number(process.env.PORT || 8000);
@@ -97,7 +101,14 @@ app.use('/api/v1', (req, res, next) => {
   next();
 });
 app.use('/api/v1', apiRateLimit);
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({
+  limit: '2mb',
+  verify(req, _res, buffer) {
+    if (/^\/api\/v1\/agents\/assignments\/[0-9a-f-]+\/(?:draft|submit)$/i.test(req.path)) {
+      req.secureAssignmentBody = buffer;
+    }
+  },
+}));
 
 const DEMO_USERS = {
   'a.chen@university.edu': {
@@ -347,10 +358,40 @@ function requireAuth(req, res, next) {
             code: 'ACCOUNT_NOT_APPROVED',
           });
         }
+        if (authenticated.user.isActive === false) {
+          return res.status(403).json({
+            detail: 'This account has been deactivated. Contact your institution administrator.',
+            code: 'ACCOUNT_INACTIVE',
+          });
+        }
         req.user = authenticated.user;
+        const pilotMode = process.env.PILOT_INVITE_ONLY === 'true';
+        if (pilotMode && (!UUID_PATTERN.test(process.env.PILOT_INSTITUTION_ID || '')
+          || !UUID_PATTERN.test(process.env.PILOT_ADMIN_ID || ''))) {
+          return res.status(503).json({ detail: 'The pilot institution and administrator must be configured.' });
+        }
+        if (pilotMode && req.user.role !== 'admin') {
+          const verifiedEmail = authenticated.verifiedEmail?.trim().toLowerCase();
+          if (req.user.institutionId !== process.env.PILOT_INSTITUTION_ID || !verifiedEmail) {
+            return res.status(403).json({ detail: 'This account has no approved pilot admission.' });
+          }
+          const { data: admission, error } = await getAdminSupabaseClient()
+            .from('pilot_roster').select('id').eq('auth_user_id', req.user.id)
+            .eq('institution_id', req.user.institutionId)
+            .eq('account_role', req.user.role === 'instructor' ? 'faculty' : 'student')
+            .eq('email', verifiedEmail).maybeSingle();
+          if (error) throw error;
+          if (!admission) return res.status(403).json({ detail: 'This account has no approved pilot admission.' });
+        }
         if (req.user.role === 'admin') {
+          if (pilotMode && req.user.id !== process.env.PILOT_ADMIN_ID) {
+            return res.status(403).json({ detail: 'This account is outside the authorized pilot.' });
+          }
           const institutionContext = await getInstitutionSetupContext(req.user.id);
           req.user = await activateSingleAdminInstitution(req.user, institutionContext);
+          if (pilotMode && req.user.institutionId !== process.env.PILOT_INSTITUTION_ID) {
+            return res.status(403).json({ detail: 'The administrator is outside the authorized pilot institution.' });
+          }
         }
         req.authSource = 'supabase';
         return runWithSupabaseRequestClient(authenticated.client, next);
@@ -376,9 +417,8 @@ function requireAuth(req, res, next) {
 }
 
 function requireRole(role) {
-  const allowedRoles = Array.isArray(role) ? role : [role];
   return (req, res, next) => {
-    if (!allowedRoles.includes(req.user.role)) {
+    if (req.user.role !== role) {
       return res.status(403).json({ detail: 'You do not have permission to perform this action.' });
     }
     next();
@@ -482,44 +522,20 @@ function asyncRoute(handler) {
   };
 }
 
-async function checkAiReadiness() {
-  try {
-    const upstream = new URL('/health', process.env.AI_SERVICE_URL || 'http://127.0.0.1:8100');
-    const response = await fetch(upstream, { signal: AbortSignal.timeout(2500), redirect: 'error' });
-    if (!response.ok) return { reachable: false, ready: false };
-    const health = await response.json();
-    const reachable = health?.service === 'student-agent-ai';
-    return { reachable, ready: reachable && health.status === 'ok' };
-  } catch {
-    return { reachable: false, ready: false };
-  }
-}
-
 app.get('/api/v1/health', asyncRoute(async (_req, res) => {
-  const checkAi = process.env.NODE_ENV === 'production';
-  const aiCheck = checkAi ? checkAiReadiness() : Promise.resolve(null);
-  const configured = isSupabaseConfigured();
   let supabaseConnected = false;
   let supabaseErrorCode;
-  if (configured) {
-    try {
-      const { error } = await getAdminSupabaseClient().from('profiles').select('id')
-        .limit(1).abortSignal(AbortSignal.timeout(2500));
-      supabaseConnected = !error;
-      supabaseErrorCode = error?.code;
-    } catch {
-      supabaseErrorCode = 'health_check_failed';
-    }
+  if (isSupabaseConfigured()) {
+    const { error } = await getAdminSupabaseClient().from('profiles').select('id').limit(1);
+    supabaseConnected = !error;
+    supabaseErrorCode = error?.code;
   }
-  const ai = await aiCheck;
-  const ready = supabaseConnected && (!checkAi || ai?.ready);
-  res.status(ready ? 200 : 503).json({
-    status: ready ? 'ok' : 'degraded',
+  res.status(isSupabaseConfigured() && supabaseConnected ? 200 : 503).json({
+    status: isSupabaseConfigured() && supabaseConnected ? 'ok' : 'degraded',
     service: 'student-agent-ai',
     demo_mode: DEMO_MODE,
-    supabase_configured: configured,
+    supabase_configured: isSupabaseConfigured(),
     supabase_connected: supabaseConnected,
-    ...(ai ? { ai_reachable: ai.reachable, ai_ready: ai.ready } : {}),
     ...(supabaseErrorCode ? { supabase_error_code: supabaseErrorCode } : {}),
     timestamp: new Date().toISOString(),
   });
@@ -563,6 +579,9 @@ app.post('/api/v1/auth/faculty-invite/validate', authRateLimit, (req, res) => {
 });
 
 app.post('/api/v1/auth/provision', authRateLimit, asyncRoute(async (req, res) => {
+  if (process.env.PILOT_INVITE_ONLY === 'true') {
+    return res.status(403).json({ detail: 'This pilot is invitation-only. Contact your institution administrator.' });
+  }
   const authorization = req.headers.authorization || '';
   const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
   if (!token) return res.status(401).json({ detail: 'A bearer access token is required.' });
@@ -607,6 +626,9 @@ app.post('/api/v1/auth/provision', authRateLimit, asyncRoute(async (req, res) =>
       return res.status(201).json(buildUserPayload(authenticated.user));
     } catch (error) {
       console.error('Supabase profile provisioning check failed:', error?.code || 'profile_error');
+      if (Number(error?.status) === 403) {
+        return res.status(403).json({ detail: error.message, code: error.code });
+      }
       return res.status(503).json({ detail: 'The Supabase profile could not be loaded.' });
     }
   }
@@ -652,6 +674,166 @@ app.post('/api/v1/me/notifications/read-all', requireAuth, asyncRoute(async (req
     .update({ read_at: new Date().toISOString() })
     .eq('recipient_id', req.user.id)
     .is('read_at', null);
+  if (error) throw error;
+  return res.json({ success: true });
+}));
+
+app.get('/api/v1/pilot/access', (_req, res) => {
+  res.json({ inviteOnly: process.env.PILOT_INVITE_ONLY === 'true' });
+});
+
+async function pilotAdminClient(req, res) {
+  const { institutionId } = req.params;
+  if (!UUID_PATTERN.test(institutionId)) {
+    res.status(400).json({ detail: 'A valid institution is required.' });
+    return null;
+  }
+  if (process.env.PILOT_INVITE_ONLY === 'true' && institutionId !== process.env.PILOT_INSTITUTION_ID) {
+    res.status(403).json({ detail: 'You cannot manage this institution.' });
+    return null;
+  }
+  const context = await getInstitutionSetupContext(req.user.id);
+  if (!requireInstitutionSetupAccess(context, institutionId)) {
+    res.status(403).json({ detail: 'You cannot manage this institution.' });
+    return null;
+  }
+  return getAdminSupabaseClient();
+}
+
+app.get('/api/v1/admin/institutions/:institutionId/pilot', requireAuth, requireRole('admin'), asyncRoute(async (req, res) => {
+  const client = await pilotAdminClient(req, res);
+  if (!client) return;
+  const institution = req.params.institutionId;
+  const [scope, roster] = await Promise.all([
+    client.from('pilot_classes').select('*').eq('institution_id', institution).maybeSingle(),
+    client.from('pilot_roster').select('id,email,full_name,institutional_id,account_role,auth_user_id')
+      .eq('institution_id', institution).order('account_role').order('email').limit(200),
+  ]);
+  if (scope.error) throw scope.error;
+  if (roster.error) throw roster.error;
+  const accountIds = roster.data.map((entry) => entry.auth_user_id).filter(Boolean);
+  const profiles = accountIds.length
+    ? await client.from('profiles').select('id,employee_id').in('id', accountIds)
+    : { data: [], error: null };
+  if (profiles.error) throw profiles.error;
+  const employeeIds = new Map((profiles.data || []).map((profile) => [profile.id, profile.employee_id]));
+  return res.json({
+    scope: scope.data,
+    roster: roster.data.map((entry) => ({
+      ...entry,
+      employee_id: entry.account_role === 'faculty' ? employeeIds.get(entry.auth_user_id) || null : null,
+    })),
+  });
+}));
+
+app.put('/api/v1/admin/institutions/:institutionId/pilot', requireAuth, requireRole('admin'), asyncRoute(async (req, res) => {
+  const client = await pilotAdminClient(req, res);
+  if (!client) return;
+  const institution = req.params.institutionId;
+  const { department_id, branch_id } = req.body || {};
+  const fields = ['academic_year', 'semester', 'section'];
+  const labels = fields.map((field) => typeof req.body?.[field] === 'string' ? req.body[field].trim() : '');
+  if (![department_id, branch_id].every((id) => typeof id === 'string' && UUID_PATTERN.test(id))
+    || labels.some((label) => !label || label.length > 40)) {
+    return res.status(400).json({ detail: 'Choose a department and branch, then enter the year, semester and section.' });
+  }
+  const { data: department, error: departmentError } = await client.from('departments')
+    .select('id').eq('id', department_id).eq('institution_id', institution).maybeSingle();
+  if (departmentError) throw departmentError;
+  const { data: branch, error: branchError } = await client.from('branches')
+    .select('id').eq('id', branch_id).eq('department_id', department_id).maybeSingle();
+  if (branchError) throw branchError;
+  if (!department || !branch) return res.status(403).json({ detail: 'The department or branch is outside this institution.' });
+  const { data, error } = await client.from('pilot_classes').upsert({
+    institution_id: institution, department_id, branch_id,
+    ...Object.fromEntries(fields.map((field, index) => [field, labels[index]])),
+  }, { onConflict: 'institution_id' }).select().single();
+  if (error?.code === '55000') return res.status(409).json({ detail: 'Reconcile the existing roster before changing class scope.' });
+  if (error) throw error;
+  return res.json(data);
+}));
+
+app.post('/api/v1/admin/institutions/:institutionId/pilot/roster', requireAuth, requireRole('admin'), asyncRoute(async (req, res) => {
+  const client = await pilotAdminClient(req, res);
+  if (!client) return;
+  const institution = req.params.institutionId;
+  const { data: scope, error: scopeError } = await client.from('pilot_classes').select('*')
+    .eq('institution_id', institution).maybeSingle();
+  if (scopeError) throw scopeError;
+  if (!scope) return res.status(409).json({ detail: 'Save the pilot class before importing its roster.' });
+  const [department, pilotCourseLinks, existing, profiles] = await Promise.all([
+    client.from('departments').select('code').eq('id', scope.department_id).eq('institution_id', institution).single(),
+    client.from('pilot_class_courses').select('course_id').eq('institution_id', institution),
+    client.from('pilot_roster').select('email,institutional_id,account_role,course_ids').eq('institution_id', institution),
+    client.from('profiles').select('email,role,roll_number,employee_id').eq('institution_id', institution),
+  ]);
+  for (const result of [department, pilotCourseLinks, existing, profiles]) if (result.error) throw result.error;
+  const courseIds = pilotCourseLinks.data.map((course) => course.course_id);
+  const courses = courseIds.length
+    ? await client.from('courses').select('id,code').in('id', courseIds)
+      .eq('institution_id', institution).eq('branch_id', scope.branch_id).eq('status', 'active')
+    : { data: [], error: null };
+  if (courses.error) throw courses.error;
+  const prior = [...existing.data, ...profiles.data.map((record) => ({
+    email: record.email, account_role: record.role,
+    institutional_id: record.role === 'student' ? record.roll_number : record.employee_id,
+  }))];
+  let rows;
+  try {
+    rows = previewPilotRoster(req.body?.role, req.body?.csv, { ...scope, departmentCode: department.data.code }, courses.data, prior);
+  } catch (error) {
+    return res.status(400).json({ detail: error.message });
+  }
+  const valid = rows.every((row) => row.issues.length === 0);
+  if (req.body?.commit !== true) return res.json({ rows, valid });
+  if (!valid) return res.status(422).json({ detail: 'Resolve the roster errors and preview again.', rows });
+  const { error } = await client.rpc('stage_pilot_roster', {
+    target_institution: institution, actor: req.user.id, expected_scope: scope.updated_at,
+    roster: rows.map(({ record, issues, ...row }) => row),
+  });
+  if (error?.code === '23505' || error?.code === '55000') {
+    return res.status(409).json({ detail: 'The roster or class changed. Preview the file again.' });
+  }
+  if (error) throw error;
+  return res.status(201).json({ count: rows.length });
+}));
+
+app.post('/api/v1/admin/institutions/:institutionId/pilot/roster/:rosterId/admit', requireAuth, requireRole('admin'), asyncRoute(async (req, res) => {
+  const client = await pilotAdminClient(req, res);
+  if (!client) return;
+  const { institutionId, rosterId } = req.params;
+  if (!UUID_PATTERN.test(rosterId)) return res.status(400).json({ detail: 'A valid roster entry is required.' });
+  const { error } = await client.rpc('admit_pilot_user', {
+    target_institution: institutionId, roster_id: rosterId, actor: req.user.id,
+  });
+  if (error?.code === 'P0002') return res.status(404).json({ detail: 'Roster entry unavailable.' });
+  if (error?.code === '55000' || error?.code === '23505') {
+    return res.status(409).json({ detail: 'Confirm the individual Auth invitation and reconcile any profile or course conflict before admission.' });
+  }
+  if (error) throw error;
+  return res.json({ success: true });
+}));
+
+app.patch('/api/v1/admin/institutions/:institutionId/pilot/roster/:rosterId/employee-id', requireAuth, requireRole('admin'), asyncRoute(async (req, res) => {
+  const client = await pilotAdminClient(req, res);
+  if (!client) return;
+  const { institutionId, rosterId } = req.params;
+  const employeeId = typeof req.body?.employeeId === 'string' ? req.body.employeeId.trim() : '';
+  if (!UUID_PATTERN.test(rosterId) || !employeeId || employeeId.length > 64 || /[\u0000-\u001f\u007f]/.test(employeeId)) {
+    return res.status(400).json({ detail: 'Provide a valid roster entry and verified employee ID.' });
+  }
+  const { error } = await client.rpc('set_pilot_faculty_employee_id', {
+    target_institution: institutionId,
+    roster_id: rosterId,
+    actor: req.user.id,
+    verified_employee_id: employeeId,
+  });
+  if (error?.code === 'P0002') return res.status(404).json({ detail: 'Admitted faculty roster entry unavailable.' });
+  if (error?.code === '42501') return res.status(403).json({ detail: 'Institution administration required.' });
+  if (error?.code === '23505' || error?.code === '55000') {
+    return res.status(409).json({ detail: 'The employee ID is already assigned or the faculty record changed.' });
+  }
+  if (error?.code === '22023') return res.status(400).json({ detail: 'Provide a verified employee ID of 1 to 64 characters.' });
   if (error) throw error;
   return res.json({ success: true });
 }));
@@ -760,17 +942,75 @@ app.get('/api/v1/admin/institutions/:institutionId/students', requireAuth, requi
   }
   const { data, error } = await getAdminSupabaseClient()
     .from('profiles')
-    .select('id,email,is_approved,branch_id')
+    .select('id,email,is_approved,is_active,roll_number,employee_id,branch_id')
     .eq('institution_id', institutionId)
     .eq('role', 'student')
     .order('email');
   if (error) throw error;
-  return res.json((data || []).map(({ id, email, is_approved: isApproved, branch_id: branchId }) => ({
+  return res.json((data || []).map(({
+    id,
+    email,
+    is_approved: isApproved,
+    is_active: isActive,
+    roll_number: rollNumber,
+    employee_id: employeeId,
+    branch_id: branchId,
+  }) => ({
     id,
     email,
     isApproved: typeof isApproved === 'boolean' ? isApproved : null,
+    isActive: typeof isActive === 'boolean' ? isActive : true,
+    rollNumber: rollNumber || null,
+    employeeId: employeeId || null,
     branchId,
   })));
+}));
+
+app.patch('/api/v1/admin/institutions/:institutionId/students/:profileId/status', requireAuth, requireRole('admin'), asyncRoute(async (req, res) => {
+  const { institutionId, profileId } = req.params;
+  const isActive = req.body?.isActive;
+  if (!UUID_PATTERN.test(institutionId) || !UUID_PATTERN.test(profileId)) {
+    return res.status(400).json({ detail: 'A valid institution and student profile are required.' });
+  }
+  if (typeof isActive !== 'boolean') {
+    return res.status(400).json({ detail: 'isActive must be true or false.' });
+  }
+  const context = await getInstitutionSetupContext(req.user.id);
+  if (!requireInstitutionSetupAccess(context, institutionId)) {
+    return res.status(403).json({ detail: 'You are not authorized to change accounts in this institution.' });
+  }
+
+  const client = getAdminSupabaseClient();
+  const { data: target, error: targetError } = await client
+    .from('profiles')
+    .select('id,role,institution_id,is_active')
+    .eq('id', profileId)
+    .maybeSingle();
+  if (targetError) throw targetError;
+  if (!target || target.role !== 'student' || target.institution_id !== institutionId) {
+    return res.status(404).json({ detail: 'Student not found in this institution.' });
+  }
+
+  const { data: updated, error: updateError } = await client
+    .from('profiles')
+    .update({ is_active: isActive })
+    .eq('id', profileId)
+    .eq('institution_id', institutionId)
+    .eq('role', 'student')
+    .select('id,is_active')
+    .maybeSingle();
+  if (updateError) throw updateError;
+  if (!updated) return res.status(409).json({ detail: 'The student account status changed. Refresh and try again.' });
+
+  await writeAuditLog({
+    institutionId,
+    actorId: req.user.id,
+    action: isActive ? 'student_account_activated' : 'student_account_deactivated',
+    entityType: 'profile',
+    entityId: profileId,
+    details: { isActive },
+  });
+  return res.json({ id: profileId, isActive: updated.is_active });
 }));
 
 app.get('/api/v1/admin/institutions/:institutionId/academic-structure', requireAuth, requireRole('admin'), asyncRoute(async (req, res) => {
@@ -1241,10 +1481,11 @@ app.get('/api/v1/admin/course-assignments', requireAuth, requireRole('admin'), a
 
 app.post('/api/v1/admin/courses', requireAuth, requireRole('admin'), asyncRoute(async (req, res) => {
   const { code, title, description, facultyId, branchId } = req.body || {};
+  const pilotSubject = process.env.PILOT_INVITE_ONLY === 'true' && facultyId === null;
   if (typeof code !== 'string' || !code.trim() || code.trim().length > 40 ||
       typeof title !== 'string' || !title.trim() || title.trim().length > 200 ||
       (description !== undefined && (typeof description !== 'string' || description.length > 2000)) ||
-      typeof facultyId !== 'string' || !UUID_PATTERN.test(facultyId) ||
+      (!pilotSubject && (typeof facultyId !== 'string' || !UUID_PATTERN.test(facultyId))) ||
       typeof branchId !== 'string' || !UUID_PATTERN.test(branchId)) {
     return res.status(400).json({ detail: 'Course code, title, faculty account, and class branch are required.' });
   }
@@ -1253,6 +1494,17 @@ app.post('/api/v1/admin/courses', requireAuth, requireRole('admin'), asyncRoute(
   const institutionId = resolveAdminInstitutionId(context, req.user.institutionId);
   if (!institutionId) {
     return res.status(403).json({ detail: 'Assign this administrator to an institution before managing courses.' });
+  }
+  if (pilotSubject) {
+    const { data, error } = await client.rpc('create_pilot_subject', {
+      target_institution: institutionId, actor: req.user.id, target_branch: branchId,
+      subject_code: code.trim(), subject_title: title.trim(), subject_description: description?.trim() || '',
+    });
+    if (error?.code === '23505' || error?.code === '55000') {
+      return res.status(409).json({ detail: error.message });
+    }
+    if (error) throw error;
+    return res.status(201).json({ success: true, enrolledStudentCount: data });
   }
   const { data: faculty, error: facultyError } = await client
     .from('profiles')
@@ -1379,7 +1631,7 @@ app.post('/api/v1/auth/logout', requireAuth, (req, res) => {
 });
 
 async function dispatchAgentRequest(req, res) {
-  const allowedPath = /^\/(?:agents\/(?:status|tutor|execute|personalized-learning|insights|recommendations|faculty\/assessments|assessments(?:\/[0-9a-f-]+(?:\/(?:submit|start))?)?|learning\/assignments(?:\/[0-9a-f-]+(?:\/retry-analysis)?)?)|documents\/ingest)$/i;
+  const allowedPath = /^\/(?:agents\/(?:status|tutor|execute|personalized-learning|insights|recommendations|faculty\/assessments|assessments(?:\/[0-9a-f-]+(?:\/submit)?)?|assignments(?:\/catalog|\/[0-9a-f-]+(?:\/(?:draft|submit|publish|ack))?)?|learning-analysis(?:\/(?:history|retry|[0-9a-f-]+))?|official-exams\/(?:parse-workbook|extract|suggest-mappings))|documents\/ingest)$/i;
   if (!allowedPath.test(req.path)) {
     return res.status(404).json({ detail: 'Agent endpoint not found.', request_id: req.requestId });
   }
@@ -1396,17 +1648,11 @@ app.use('/api/v1', (req, res, next) => {
       if (!res.headersSent) res.status(404).json({ detail: 'API endpoint not found.' });
     });
   };
-  if (req.method === 'POST' && req.path === '/attendance/upload/preview') {
-    return requireAuth(req, res, () => requireRole('instructor')(req, res, () =>
-      uploadRateLimit(req, res, () =>
-        upload.single('file')(req, res, (error) => error ? next(error) : dispatch())
-      )
-    ));
-  }
   if (req.method === 'POST' && (/^\/courses\/[^/]+\/documents$/.test(req.path)
     || /^\/courses\/[^/]+\/materials$/.test(req.path)
     || /^\/projects\/[^/]+\/documents$/.test(req.path)
-    )) {
+    || /^\/faculty\/official-examinations\/[^/]+\/question-paper$/.test(req.path)
+    || /^\/agents\/official-exams\/parse-workbook$/.test(req.path))) {
     return requireAuth(req, res, () => uploadRateLimit(req, res, () =>
       upload.single('file')(req, res, (error) => error ? next(error) : dispatch())
     ));
@@ -1437,9 +1683,60 @@ app.get('/api/v1/me/courses/:courseId', requireAuth, asyncRoute(async (req, res)
   return res.json(course);
 }));
 
-app.get('/api/v1/faculty/courses/:courseId/roster', requireAuth, requireRole('instructor'), (_req, res) => (
-  res.status(503).json({ detail: 'The database-backed faculty roster is unavailable in demo mode.' })
-));
+app.get('/api/v1/faculty/courses/:courseId/roster', requireAuth, requireRole('instructor'), asyncRoute(async (req, res) => {
+  const courseId = req.params.courseId;
+  if (DEMO_MODE) {
+    const course = courseCatalog.find((item) => item.id === courseId);
+    if (!course) return res.status(404).json({ detail: 'Course not found.' });
+    return res.json([{
+      id: 'demo-student-1',
+      name: 'Alex Chen',
+      email: 'a.chen@university.edu',
+      score: '—',
+      status: 'No evidence',
+      weakArea: 'Not available in demo mode',
+      lastActive: 'Not recorded',
+    }]);
+  }
+  if (!isSupabaseConfigured()) {
+    return res.status(503).json({ detail: 'Supabase is not configured.' });
+  }
+  if (!UUID_PATTERN.test(courseId)) {
+    return res.status(400).json({ detail: 'A valid course ID is required.' });
+  }
+  const client = getAdminSupabaseClient();
+  const { data: course, error: courseError } = await client
+    .from('courses')
+    .select('id,institution_id,instructor_id')
+    .eq('id', courseId)
+    .maybeSingle();
+  if (courseError) throw courseError;
+  if (!course) return res.status(404).json({ detail: 'Course not found.' });
+  if (course.instructor_id !== req.user.id) {
+    return res.status(403).json({ detail: 'This course is not assigned to the authenticated faculty account.' });
+  }
+  if (req.user.institutionId && course.institution_id !== req.user.institutionId) {
+    return res.status(403).json({ detail: 'This course is outside the faculty institution.' });
+  }
+  const { data: enrollments, error: enrollmentError } = await client
+    .from('enrollments')
+    .select('student_id,status,profiles(id,email,full_name,is_approved,is_active)')
+    .eq('course_id', courseId)
+    .in('status', ['active', 'enrolled']);
+  if (enrollmentError) throw enrollmentError;
+  return res.json((enrollments || [])
+    .filter((row) => row.profiles?.is_approved === true && row.profiles?.is_active !== false)
+    .map((row) => ({
+      id: row.student_id,
+      name: row.profiles?.full_name || row.profiles?.email || row.student_id,
+      email: row.profiles?.email || '',
+      score: '—',
+      status: 'No evidence',
+      weakArea: 'Not recorded',
+      lastActive: 'Not recorded',
+    }))
+    .sort((left, right) => left.name.localeCompare(right.name)));
+}));
 
 app.get('/api/v1/me/progress', requireAuth, requireRole('student'), asyncRoute(async (req, res) => {
   
@@ -1542,7 +1839,7 @@ app.get('/api/v1/courses/:courseId/learning-path', requireAuth, requireRole('stu
   res.json(list.length ? list : learningPath);
 }));
 
-app.get('/api/v1/chat/sessions', requireAuth, requireRole(['student', 'instructor']), asyncRoute(async (req, res) => {
+app.get('/api/v1/chat/sessions', requireAuth, requireRole('student'), asyncRoute(async (req, res) => {
   
   const sessionsForUser = chatSessions
     .filter((session) => session.ownerId === req.user.id)
@@ -1550,7 +1847,7 @@ app.get('/api/v1/chat/sessions', requireAuth, requireRole(['student', 'instructo
   res.json(sessionsForUser);
 }));
 
-app.post('/api/v1/chat/sessions', requireAuth, requireRole(['student', 'instructor']), asyncRoute(async (req, res) => {
+app.post('/api/v1/chat/sessions', requireAuth, requireRole('student'), asyncRoute(async (req, res) => {
   const { title, courseId, courseCode } = req.body || {};
   
   if (courseId && !courseCatalog.some((course) => course.id === courseId)) {
@@ -1572,7 +1869,7 @@ app.post('/api/v1/chat/sessions', requireAuth, requireRole(['student', 'instruct
   return res.status(201).json(publicSession);
 }));
 
-app.get('/api/v1/chat/sessions/:sessionId/messages', requireAuth, requireRole(['student', 'instructor']), asyncRoute(async (req, res) => {
+app.get('/api/v1/chat/sessions/:sessionId/messages', requireAuth, requireRole('student'), asyncRoute(async (req, res) => {
   
   const { sessionId } = req.params;
   const session = chatSessions.find((item) => item.id === sessionId);
@@ -1583,7 +1880,7 @@ app.get('/api/v1/chat/sessions/:sessionId/messages', requireAuth, requireRole(['
   res.json(chatMessages[sessionId] || []);
 }));
 
-app.post('/api/v1/chat/sessions/:sessionId/messages', requireAuth, requireRole(['student', 'instructor']), asyncRoute(async (req, res) => {
+app.post('/api/v1/chat/sessions/:sessionId/messages', requireAuth, requireRole('student'), asyncRoute(async (req, res) => {
   const { content } = req.body || {};
 
   if (typeof content !== 'string' || !content.trim()) {
@@ -1788,7 +2085,23 @@ app.post('/api/v1/courses/:courseId/documents', requireAuth, requireRole('instru
 }));
 
 app.get('/api/v1/lab/problems', requireAuth, requireRole('student'), (_req, res) => {
-  return res.status(503).json({ detail: 'Coding problem content is not configured on this server.' });
+  if (DEMO_MODE) {
+    return res.json([{
+      id: 'prob_avl_rot',
+      title: 'AVL Tree Left Rotation',
+      courseCode: 'CS201',
+      topicTag: 'AVL Trees',
+      difficulty: 'Medium',
+      description: 'Given a right-skewed AVL node, implement the left-rotation step while preserving the binary-search-tree invariant.',
+      examples: [{ input: 'node(5, right=node(7, right=node(9)))', output: 'root=7', explanation: 'The old root becomes the left child after rotation.' }],
+      constraints: ['O(1) time', 'Do not create duplicate nodes'],
+      starterCode: { python: 'def left_rotate(root):\n    pass', javascript: 'function leftRotate(root) {\n}\n', java: 'public static Node leftRotate(Node root) {\n    return null;\n}', cpp: 'Node* leftRotate(Node* root) {\n    return nullptr;\n}', c: 'Node* left_rotate(Node* root) {\n    return NULL;\n}' },
+      solutionTemplates: {},
+      testCases: [{ id: 'tc-1', input: 'balanced-right-heavy', expected: 'right-child-is-root', isHidden: false }],
+      hints: ['Identify the pivot as the right child.', 'Reattach the pivot left subtree to the old root.'],
+    }]);
+  }
+  return res.status(503).json({ detail: 'Coding problem content is unavailable in this environment.' });
 });
 
 app.post('/api/v1/lab/execute', requireAuth, requireRole('student'), (_req, res) => {

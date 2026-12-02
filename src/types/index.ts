@@ -103,6 +103,38 @@ export interface VerifiedSemesterResult {
   verifiedAt: string;
 }
 
+export interface OfficialExamStudentResult {
+  id: string;
+  examinationId?: string;
+  examinationTitle: string;
+  examinationType: string;
+  courseId: string;
+  courseTitle: string;
+  courseCode?: string;
+  marks: number;
+  maximumMarks: number;
+  percentage?: number | null;
+  publishedAt?: string;
+  questionResults: Array<{
+    questionNumber: number;
+    marks: number;
+    maximumMarks: number;
+    courseUnitTitle: string;
+    courseUnitId?: string;
+    topicId?: string | null;
+    topicTitle?: string | null;
+    courseOutcomeId?: string | null;
+    courseOutcomeCode: string | null;
+  }>;
+  topicResults?: Array<{
+    topicId: string; topicTitle: string; marks: number; maximumMarks: number; percentage: number | null;
+  }>;
+  outcomeResults?: Array<{
+    courseOutcomeId: string; courseOutcomeCode: string; marks: number; maximumMarks: number; percentage: number | null;
+  }>;
+  topicEvidenceAvailable?: boolean;
+}
+
 export interface Topic {
   id: string;
   courseId: string;
@@ -143,6 +175,7 @@ export interface StudyDocument {
   fileSize: string;
   pages?: number;
   status: DocumentStatus;
+  published?: boolean;
   uploadedAt: string;
   chunksCount?: number;
   vectorStatus?: string;
@@ -161,7 +194,7 @@ export interface CourseMaterial {
   title: string;
   description: string;
   category: CourseMaterialCategory;
-  fileType: 'pdf' | 'text' | 'markdown';
+  fileType: 'pdf' | 'docx' | 'text' | 'markdown';
   fileSizeBytes: number;
   uploadedAt: string;
   uploadedBy: string;
@@ -201,7 +234,7 @@ export interface Assessment {
 export interface AssessmentSubmission {
   assessmentId: string;
   studentId: string;
-  answers: Record<string, number | string>; // questionId -> optionIndex or response text
+  answers: Record<string, number>; // questionId -> optionIndex
   timeSpentSeconds: number;
   aiGenerated?: boolean;
 }
@@ -210,24 +243,17 @@ export interface QuestionResult {
   questionId: string;
   questionText: string;
   selectedOption: number;
-  selectedAnswer?: string | number;
-  correctAnswer?: string;
   correctOption?: number;
   isCorrect?: boolean;
   explanation?: string;
-  topic?: string;
-  score?: number;
 }
 
 export interface AssessmentResult {
   submissionId: string;
   assessmentId: string;
-  courseId?: string;
   assessmentTitle: string;
   courseCode: string;
   score: number;
-  marksObtained?: number;
-  maximumScore?: number;
   totalQuestions: number;
   percentage: number;
   passed: boolean;
@@ -247,13 +273,12 @@ export interface AssessmentResult {
   };
   aiGenerated?: boolean;
   official?: boolean;
-  status?: string;
-  learningAnalysisStatus?: string;
 }
 
 export interface SourceCitation {
   documentId: string;
   sourceChunkId?: string;
+  retrievalMode?: 'semantic' | 'lexical';
   chunkIndex?: number;
   documentTitle: string;
   pageNumber?: number;
@@ -263,22 +288,23 @@ export interface SourceCitation {
 }
 
 export interface AgentLayerStep {
-  layerNumber: 1 | 2 | 3 | 4 | 5 | 6;
+  layerNumber: number;
   layerName: string;
   description: string;
   durationMs: number;
-  status: 'completed' | 'active' | 'pending';
+  status: 'completed' | 'active' | 'pending' | 'failed';
 }
 
 export interface AgentWorkflowResult {
   task_type: string;
+  workflow_id?: string;
   data: Record<string, unknown>;
   agent_steps: {
     agent_id: string;
     name: string;
     description: string;
     duration_ms: number;
-    status: 'completed';
+    status: 'completed' | 'failed';
   }[];
 }
 
@@ -295,8 +321,6 @@ export interface GeneratedPracticeAssessmentResponse {
   courseId: string;
   title: string;
   topic: string;
-  topics?: string[];
-  subject?: string;
   difficulty: Assessment['difficulty'];
   format: 'mcq' | 'descriptive';
   aiGenerated: true;
@@ -308,88 +332,6 @@ export interface GeneratedPracticeAssessment extends GeneratedPracticeAssessment
   courseCode?: string;
   durationMinutes: number;
   passingScore: number;
-}
-
-export interface LearningAssignmentCard {
-  id: string;
-  assignmentNumber: number;
-  name: string;
-  displayName: string;
-  subject: string;
-  courseId: string;
-  courseCode: string;
-  topics: string[];
-  completionDate: string;
-  score: number;
-  maximumScore: number;
-  percentage: number;
-  completionStatus: 'RESULTS_PUBLISHED';
-  learningAnalysisStatus: string;
-  difficulty: Assessment['difficulty'];
-  totalQuestions: number;
-}
-
-export interface LearningTopicPerformance {
-  topic: string;
-  courseId: string | null;
-  courseCode: string;
-  attempts: number;
-  correct: number;
-  accuracy: number;
-  estimatedMastery: number | null;
-  evidenceStatus: 'MEASURED' | 'INSUFFICIENT_EVIDENCE';
-  assignmentCount: number;
-  repeatedIncorrectAnswers: number;
-  improvementAcrossAssignments: number | null;
-}
-
-export interface LearningAssignmentOverview {
-  totalAssignmentsCompleted: number;
-  totalQuestionsAttempted: number;
-  correctAnswers: number;
-  overallAccuracy: number | null;
-  overallTopicMastery: LearningTopicPerformance[];
-  topicsRequiringImprovement: LearningTopicPerformance[];
-  strengths: LearningTopicPerformance[];
-  repeatedIncorrectTopics: LearningTopicPerformance[];
-  difficultyPerformance: {
-    difficulty: Assessment['difficulty'];
-    attempted: number;
-    correct: number;
-    accuracy: number;
-  }[];
-  personalizedLearningPlan: {
-    topic: string;
-    courseId: string | null;
-    courseCode: string;
-    priority: 'high' | 'medium';
-    action: string;
-    reason: string;
-    evidenceStatus: 'MEASURED' | 'INSUFFICIENT_EVIDENCE';
-  }[];
-  evidenceNote: string;
-}
-
-export interface LearningAssignmentHistory {
-  overview: LearningAssignmentOverview;
-  completedAssignments: LearningAssignmentCard[];
-}
-
-export interface LearningAssignmentDetail {
-  assignment: LearningAssignmentCard;
-  details: {
-    totalQuestions: number;
-    correctAnswers: number;
-    incorrectAnswers: number;
-    marksObtained: number;
-    maximumScore: number;
-    percentage: number;
-    topicPerformance: AssessmentResult['topicBreakdown'];
-    questionResults: QuestionResult[];
-    difficultyPerformance: LearningAssignmentOverview['difficultyPerformance'];
-    strengths: LearningTopicPerformance[];
-    weaknesses: LearningTopicPerformance[];
-  };
 }
 
 export interface ChatMessage {

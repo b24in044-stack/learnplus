@@ -1,7 +1,7 @@
 begin;
 
 create extension if not exists pgtap with schema extensions;
-select plan(7);
+select plan(14);
 
 insert into auth.users (
   id, aud, role, email, encrypted_password, email_confirmed_at,
@@ -110,6 +110,29 @@ values
     'Student B conversation'
   );
 
+update public.profiles set is_approved=true where id='10000000-0000-4000-8000-000000000001';
+
+insert into public.documents(id,owner_id,title,file_type,file_size_bytes,object_path,status,active_generation)
+values
+ ('60000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000001','Own note','text',24,'lexical-own-test','ready','active'),
+ ('60000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000002','Private note','text',24,'lexical-private-test','ready','active');
+insert into public.document_chunks(document_id,generation_id,chunk_index,content,embedding)
+values
+ ('60000000-0000-4000-8000-000000000001','active',0,'Recursion uses base cases',array_fill(0::real,array[384])::extensions.vector),
+ ('60000000-0000-4000-8000-000000000001','stale',0,'Recursion is stale',array_fill(0::real,array[384])::extensions.vector),
+ ('60000000-0000-4000-8000-000000000002','active',0,'Recursion is private',array_fill(0::real,array[384])::extensions.vector);
+
+insert into public.documents(id,owner_id,course_id,title,file_type,file_size_bytes,object_path,status,
+  active_generation,visibility,published)
+values ('60000000-0000-4000-8000-000000000003','10000000-0000-4000-8000-000000000003',
+  '20000000-0000-4000-8000-000000000001','Published notes','text',24,'lexical-course-test','ready','active','course',true);
+insert into public.document_chunks(document_id,course_id,generation_id,chunk_index,content,embedding_model,embedding)
+values ('60000000-0000-4000-8000-000000000003','20000000-0000-4000-8000-000000000001',
+  'active',0,'Recursion uses inductive reasoning','lexical-only',null);
+insert into public.course_materials(course_id,owner_id,title,document_id,published,publication_status)
+values ('20000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000003',
+  'Published notes','60000000-0000-4000-8000-000000000003',true,'published');
+
 set local role authenticated;
 select set_config(
   'request.jwt.claims',
@@ -117,6 +140,21 @@ select set_config(
   true
 );
 select set_config('request.jwt.claim.sub', '10000000-0000-4000-8000-000000000001', true);
+select lives_ok('select count(*) from public.project_members',
+  'Project member reads do not recurse through project RLS');
+
+select is((select count(*)::int from public.search_document_chunks('recursion')), 1,
+  'Keyword retrieval excludes private foreign documents and stale generations');
+select is((select document_title from public.search_document_chunks('recursive')), 'Own note',
+  'Keyword retrieval ranks active owned text with stemming');
+select throws_ok($$select * from public.search_document_chunks('recursion',5,'20000000-0000-4000-8000-000000000002')$$,
+  '42501','Course access is not authorized','Keyword retrieval rejects an unauthorized course');
+select ok(not has_function_privilege('anon','public.search_document_chunks(text,integer,uuid)','execute'),
+  'Anonymous users cannot execute keyword search');
+select is((select document_title from public.search_document_chunks('recursion',5,'20000000-0000-4000-8000-000000000001')),
+  'Published notes','Enrolled student can retrieve published lexical-only material');
+select throws_ok($$select * from public.search_document_chunks('recursion',1000)$$,
+  '22023','Invalid document search parameters','Keyword search applies database result limits');
 
 select is(
   (select role from public.profiles where id = (select auth.uid())),

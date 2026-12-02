@@ -28,10 +28,11 @@ export async function proxyAgentRequest(req, res, {
     base.search = req.url.slice(req.path.length);
 
     const headers = { 'X-Request-ID': requestId };
+    if (req.user?.id) headers['X-Pilot-Actor'] = req.user.id;
     const authorization = req.get('authorization');
     if (authorization) headers.Authorization = authorization;
     if (req.method !== 'GET' && req.method !== 'HEAD') {
-      headers['Content-Type'] = 'application/json';
+      headers['Content-Type'] = req.file ? 'application/octet-stream' : 'application/json';
     }
 
     const response = await fetchImpl(base, {
@@ -39,7 +40,7 @@ export async function proxyAgentRequest(req, res, {
       headers,
       ...(req.method === 'GET' || req.method === 'HEAD'
         ? {}
-        : { body: JSON.stringify(req.body || {}) }),
+        : { body: req.file?.buffer ?? req.secureAssignmentBody ?? JSON.stringify(req.body || {}) }),
       signal: controller.signal,
     });
 
@@ -69,7 +70,9 @@ export async function proxyAgentRequest(req, res, {
       }));
       return jsonResponse(res, 502, 'The AI agent service returned an invalid response.', requestId);
     }
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    const assignmentList = response.ok && req.method === 'GET'
+      && /^\/agents\/assignments(?:\/catalog)?$/i.test(req.path);
+    if (!payload || typeof payload !== 'object' || (Array.isArray(payload) && !assignmentList)) {
       logger.error(JSON.stringify({
         event: 'ai_agent_upstream_invalid_payload',
         request_id: requestId,
@@ -81,6 +84,8 @@ export async function proxyAgentRequest(req, res, {
     }
 
     res.set('X-Request-ID', requestId);
+    const retryAfter = response.headers.get('retry-after');
+    if (retryAfter && /^\d+$/.test(retryAfter)) res.set('Retry-After', retryAfter);
     return res.status(response.status).json(payload);
   } catch (error) {
     const timedOut = error?.name === 'AbortError';

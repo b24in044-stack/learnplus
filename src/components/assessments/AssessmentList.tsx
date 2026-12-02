@@ -11,22 +11,17 @@ import {
 } from 'lucide-react';
 import { Assessment, Course } from '../../types';
 import { api } from '../../services/api';
-import { NavTab } from '../layout/Sidebar';
-import { AssignmentGenerationWorkspace } from './AssignmentGenerationWorkspace';
 
 interface AssessmentListProps {
   courses: Course[];
   onStartQuiz: (assessment: Assessment) => void;
-  onNavigate: (tab: NavTab, params?: { topicQuery?: string; courseId?: string }) => void;
+  onOpenGenerator: () => void;
 }
 
-export const AssessmentList: React.FC<AssessmentListProps> = ({ courses, onStartQuiz, onNavigate }) => {
+export const AssessmentList: React.FC<AssessmentListProps> = ({ courses, onStartQuiz, onOpenGenerator }) => {
   const [assessments, setAssessments] = useState<Assessment[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterCourse, setFilterCourse] = useState('all');
-  const [isGenerating, setIsGenerating] = useState(false);
-  const [generationError, setGenerationError] = useState<string | null>(null);
-  const [showAssignmentGenerator, setShowAssignmentGenerator] = useState(false);
 
   const loadAssessments = async () => {
     const list = await api.getAssessments();
@@ -47,60 +42,6 @@ export const AssessmentList: React.FC<AssessmentListProps> = ({ courses, onStart
     if (filterCourse !== 'all' && a.courseId !== filterCourse) return false;
     return true;
   });
-
-  if (showAssignmentGenerator) {
-    return (
-      <AssignmentGenerationWorkspace
-        courses={courses}
-        onNavigate={onNavigate}
-        onBack={() => setShowAssignmentGenerator(false)}
-      />
-    );
-  }
-
-  const generatePractice = async () => {
-    const course = courses.find((item) => item.id === filterCourse) || courses[0];
-    if (!course) return;
-    setIsGenerating(true);
-    setGenerationError(null);
-    try {
-      const generated = await api.generatePracticeAssessment({
-        courseId: course.id,
-        courseCode: course.code,
-        topic: course.topics?.[0]?.title || course.title,
-        difficulty: 'Intermediate',
-        learningObjectives: course.description ? [course.description] : [],
-        questionCount: 5,
-      });
-      const assessment: Assessment = {
-        id: generated.assessmentId,
-        courseId: generated.courseId,
-        courseCode: generated.courseCode || course.code,
-        title: generated.title,
-        topic: generated.topic,
-        difficulty: generated.difficulty,
-        questionCount: generated.questions.length,
-        durationMinutes: generated.durationMinutes,
-        passingScore: generated.passingScore,
-        attemptsCount: 0,
-        aiGenerated: true,
-        official: false,
-        questions: generated.questions.map((question) => ({
-          id: question.id,
-          questionText: question.question,
-          options: question.options,
-          explanation: '',
-          topicTag: question.topic,
-        })),
-      };
-      setAssessments((current) => [assessment, ...current]);
-      onStartQuiz(assessment);
-    } catch (error) {
-      setGenerationError(error instanceof Error ? error.message : 'AI practice assessment generation failed.');
-    } finally {
-      setIsGenerating(false);
-    }
-  };
 
   return (
     <div className="p-6 md:p-8 max-w-7xl mx-auto space-y-6">
@@ -142,27 +83,14 @@ export const AssessmentList: React.FC<AssessmentListProps> = ({ courses, onStart
           </select>
           <button
             type="button"
-            onClick={() => void generatePractice()}
-            disabled={isGenerating || courses.length === 0}
+            onClick={onOpenGenerator}
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#4338CA] hover:bg-[#3730A3] disabled:opacity-60 rounded-lg transition-colors shadow-xs"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            {isGenerating ? 'Generating...' : 'Generate AI Practice'}
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowAssignmentGenerator(true)}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-[#4338CA] bg-white hover:bg-indigo-50 border border-indigo-200 rounded-lg transition-colors"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            Create my own assignment
+            Open Assignment Generation
           </button>
         </div>
       </div>
-      {generationError && (
-        <p role="alert" className="text-xs text-[#B91C1C]">{generationError}</p>
-      )}
-
       {/* Assessment Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         {filtered.map((asmt) => {

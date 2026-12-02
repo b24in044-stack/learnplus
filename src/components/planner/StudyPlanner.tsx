@@ -15,7 +15,7 @@ import {
   ChevronRight,
   Check
 } from 'lucide-react';
-import { Course, LearningAssignmentOverview, StudyPlannerSession, StudyPlannerTask } from '../../types';
+import { Course, StudyPlannerSession, StudyPlannerTask } from '../../types';
 import { api } from '../../services/api';
 import { Card } from '../ui/Card';
 import { Button } from '../ui/Button';
@@ -40,14 +40,30 @@ interface StudyPlannerProps {
 export const StudyPlanner: React.FC<StudyPlannerProps> = ({ courses, onNavigate }) => {
   const [sessions, setSessions] = useState<StudyPlannerSession[]>([]);
   const [tasks, setTasks] = useState<StudyPlannerTask[]>([]);
-  const [learningPlan, setLearningPlan] = useState<LearningAssignmentOverview['personalizedLearningPlan']>([]);
-  const [isLearningPlanLoading, setIsLearningPlanLoading] = useState(true);
-  const [learningPlanError, setLearningPlanError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [showAddModal, setShowAddModal] = useState(false);
   const [viewMode, setViewMode] = useState<'calendar' | 'agenda'>('calendar');
   const [selectedCourseFilter, setSelectedCourseFilter] = useState<string>('all');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [activities, setActivities] = useState<Awaited<ReturnType<typeof api.generateAiStudyPlan>> | null>(null);
+  const [availableMinutes, setAvailableMinutes] = useState('');
+  const [isOptimizing, setIsOptimizing] = useState(false);
+
+  const optimize = async () => {
+    setIsOptimizing(true);
+    setErrorMessage(null);
+    try {
+      setActivities(await api.generateAiStudyPlan({
+        examFocusCourseId: selectedCourseFilter === 'all' ? undefined : selectedCourseFilter,
+        dailyTargetHours: availableMinutes ? Number(availableMinutes) / 60 : undefined,
+      }));
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Study recommendations could not be loaded.');
+    } finally {
+      setIsOptimizing(false);
+    }
+  };
+
 
   // New session form state
   const [newTitle, setNewTitle] = useState('');
@@ -75,27 +91,6 @@ export const StudyPlanner: React.FC<StudyPlannerProps> = ({ courses, onNavigate 
       }
     };
     loadData();
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    api.getLearningAssignmentHistory().then(
-      (history) => {
-        if (active) setLearningPlan(history.overview.personalizedLearningPlan);
-      },
-      (error: unknown) => {
-        if (active) {
-          setLearningPlanError(
-            error instanceof Error ? error.message : 'Learning Agent recommendations could not be loaded.',
-          );
-        }
-      },
-    ).finally(() => {
-      if (active) setIsLearningPlanLoading(false);
-    });
-    return () => {
-      active = false;
-    };
   }, []);
 
   const handleToggleSession = async (id: string) => {
@@ -205,10 +200,11 @@ export const StudyPlanner: React.FC<StudyPlannerProps> = ({ courses, onNavigate 
           <Button
             variant="outline"
             size="sm"
-            disabled
+            disabled={isOptimizing}
+            onClick={() => void optimize()}
             icon={<Sparkles className="w-3.5 h-3.5 text-[#4338CA]" />}
           >
-            AI optimization unavailable
+            {isOptimizing ? 'Finding activities…' : 'Prioritize study activities'}
           </Button>
 
           <Button
@@ -224,39 +220,21 @@ export const StudyPlanner: React.FC<StudyPlannerProps> = ({ courses, onNavigate 
 
       {errorMessage && <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">{errorMessage}</p>}
 
-      <section
-        className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-5"
-        aria-label="Personalized learning plan"
-      >
-        <div className="flex items-center gap-2">
-          <Sparkles className="h-4 w-4 text-[#4338CA]" aria-hidden="true" />
-          <h2 className="text-sm font-bold text-[#0F172A]">Learning Agent recommendations</h2>
-        </div>
-        <p className="mt-1 text-xs text-[#64748B]">
-          Updated from your published, backend-graded assignments. Mastery is estimated only when sufficient evidence exists.
-        </p>
-        {isLearningPlanLoading ? (
-          <p className="mt-3 text-xs text-[#64748B]" role="status">Loading personalized recommendations…</p>
-        ) : learningPlanError ? (
-          <p className="mt-3 text-xs text-red-700" role="alert">{learningPlanError}</p>
-        ) : learningPlan.length ? (
-          <ul className="mt-3 grid gap-3 md:grid-cols-2">
-            {learningPlan.map((item) => (
-              <li key={`${item.courseId || 'course'}-${item.topic}`} className="rounded-lg border border-indigo-100 bg-white p-3">
-                <p className="text-xs font-bold text-[#0F172A]">
-                  {item.topic}{item.courseCode ? ` · ${item.courseCode}` : ''}
-                </p>
-                <p className="mt-1 text-xs text-[#475569]">{item.reason}</p>
-                <p className="mt-1 text-xs text-[#475569]">{item.action}</p>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="mt-3 text-xs text-[#64748B]">
-            Complete an assignment to get evidence-based study recommendations.
-          </p>
-        )}
-      </section>
+      <Card className="space-y-3 p-4">
+        <label className="flex flex-wrap items-center gap-2 text-sm">
+          Available minutes (optional)
+          <input type="number" min={15} max={720} value={availableMinutes} onChange={(event) => setAvailableMinutes(event.target.value)} className="w-24 rounded-lg border border-slate-300 px-2 py-1" />
+        </label>
+        {activities?.length === 0 && <p className="text-sm text-slate-600">No weak topics with recorded attempts are available for this selection.</p>}
+        {activities?.map((activity) => (
+          <div key={`${activity.courseId}:${activity.topic}`} className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-sm">
+            <div><strong>{activity.topic}</strong><p className="text-slate-600">{activity.estimatedMinutes} min · {activity.reason}</p></div>
+            <Button size="sm" variant="outline" onClick={() => onNavigate(activity.action === 'tutor' ? 'tutor' : 'assignment-generation', { courseId: activity.courseId, topicQuery: activity.topic })}>
+              {activity.action === 'tutor' ? 'Open Tutor' : 'Open Practice'}
+            </Button>
+          </div>
+        ))}
+      </Card>
 
       {/* KPI Stats Strip */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">

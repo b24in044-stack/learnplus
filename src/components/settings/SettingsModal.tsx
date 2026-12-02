@@ -56,13 +56,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
     }, 800);
   };
 
-  const plannedLayers = [
-    { num: 1, name: 'Input Processing', desc: 'Planned capability; no multi-modal processing service is connected.' },
-    { num: 2, name: 'Student Context', desc: 'Profile and progress records are stored; no AI memory/reasoning service is connected.' },
-    { num: 3, name: 'Pedagogical Planning', desc: 'No live AI planning provider is configured.' },
-    { num: 4, name: 'Document Retrieval', desc: 'Document extraction, embeddings, and retrieval are not configured.' },
-    { num: 5, name: 'Formative Assessment', desc: 'Faculty can generate Groq-powered drafts for review; publishing remains an explicit faculty action.' },
-    { num: 6, name: 'Response Validation', desc: 'No automated AI safety/grounding validation service is connected.' }
+  const architectureLayers = [
+    { num: 1, name: 'User Interface Layer', desc: 'Student, faculty and administrator workspaces.' },
+    { num: 2, name: 'Multi-Agent Coordination Layer', desc: 'Nine registered agents and workflow routing.' },
+    { num: 3, name: 'Learner Intelligence Layer', desc: 'Student Modeling, Knowledge Tracing and Learning Analytics.' },
+    { num: 4, name: 'LLM + RAG Layer', desc: 'Groq generation and document retrieval when configured.' },
+    { num: 5, name: 'Knowledge & Data Layer', desc: 'Supabase academic records, course concepts and educational documents.' },
+    { num: 6, name: 'System Infrastructure Layer', desc: 'Express, FastAPI and Supabase authentication.' }
   ];
 
   return (
@@ -200,11 +200,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
             <div className="flex items-center gap-1.5">
               <Layers className="w-4 h-4 text-[#4338CA]" />
               <h3 className="text-xs font-semibold text-[#0F172A]">
-                Planned AI Capabilities (not active)
+                System Architecture
               </h3>
             </div>
             <div className="space-y-2">
-              {plannedLayers.map((layer) => (
+              {architectureLayers.map((layer) => (
                 <div
                   key={layer.num}
                   className="p-2.5 rounded-lg border border-[#E2E8F0] bg-white flex items-start gap-3"

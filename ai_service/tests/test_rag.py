@@ -25,7 +25,19 @@ def test_text_extraction_normalizes_and_rejects_empty_or_non_utf8_text():
     with pytest.raises(ValueError, match="valid UTF-8"):
         extract_document(b"\xff", "text", 100)
     with pytest.raises(ValueError, match="Only PDF"):
-        extract_document(b"binary", "docx", 100)
+        extract_document(b"binary", "unsupported", 100)
+
+def test_docx_extraction_returns_readable_paragraphs():
+    from docx import Document
+
+    buffer = io.BytesIO()
+    document = Document()
+    document.add_paragraph("AVL trees use rotations.")
+    document.add_paragraph("A left rotation restores balance.")
+    document.save(buffer)
+
+    pages = extract_document(buffer.getvalue(), "docx", 1000)
+    assert pages[0].content == "AVL trees use rotations.\nA left rotation restores balance."
 
 
 def test_text_extraction_enforces_extracted_character_limit():
@@ -114,7 +126,8 @@ class FakeQuery:
         self.single = True
         return self
 
-    def insert(self, rows):
+    def insert(self, rows, *, returning):
+        assert returning == "minimal"
         self.inserted = rows
         self.client.insertions.append((self.table_name, rows))
         return self
@@ -131,7 +144,7 @@ class FakeQuery:
             and all(row.get(field) in values for field, values in self.in_filters.items())
         ]
         if self.single:
-            return SimpleNamespace(data=rows[0] if rows else None)
+            return SimpleNamespace(data=rows[0]) if rows else None
         return SimpleNamespace(data=rows)
 
 
@@ -341,3 +354,13 @@ async def test_supabase_chunk_write_rejects_invalid_embedding_before_database_ac
         )
 
     assert client.insertions == []
+
+
+@pytest.mark.asyncio
+async def test_missing_supabase_document_is_reported_as_not_found():
+    document_id = uuid4()
+    client = FakeSupabase(document_id)
+    client.tables["documents"] = []
+    repository = SupabaseRAGRepository(Settings(_env_file=None), "test-token", uuid4(), client=client)
+    with pytest.raises(LookupError, match="Document was not found"):
+        await repository.get_document(document_id)

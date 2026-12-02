@@ -56,6 +56,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [isRestoringSession, setIsRestoringSession] = useState(true);
   const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
+  const pilotPasswordSetup = useRef(false);
   const [sessionVersion, setSessionVersion] = useState(0);
 
   const [user, setUser] = useState<User>(() => ({ ...EMPTY_USER, role }));
@@ -190,6 +191,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!isSupabaseConfigured()) throw new Error('Password recovery is not configured.');
     const { data, error } = await getSupabaseClient().auth.updateUser({ password });
     if (error || !data.user) throw error || new Error('The password reset session is invalid or expired.');
+    if (pilotPasswordSetup.current) {
+      pilotPasswordSetup.current = false;
+      await signOut();
+      return;
+    }
     const { data: sessionData, error: sessionError } = await getSupabaseClient().auth.getSession();
     if (sessionError || !sessionData.session) throw sessionError || new Error('The password reset session is invalid or expired.');
     api.setToken(sessionData.session.access_token);
@@ -211,6 +217,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       isSigningOut.current = false;
     }
     setIsAuthenticated(false);
+    setIsPasswordRecovery(false);
     setRole(newRole);
     localStorage.setItem('sa_ai_role', newRole);
     setUser({ ...EMPTY_USER, role: newRole });
@@ -219,9 +226,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const resetAuthState = useCallback(() => {
+    authSessionUserId.current = null;
+    sessionGeneration.current += 1;
     api.setToken(null);
     api.clearUserData();
     setIsAuthenticated(false);
+    setIsPasswordRecovery(false);
+    setIsRestoringSession(false);
     setSessionVersion((version) => version + 1);
     localStorage.removeItem('sa_ai_auth_token');
     localStorage.removeItem('sa_ai_role');
@@ -278,6 +289,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
       if (!active) return;
       if (isSigningOut.current) return;
+      if (session && import.meta.env.VITE_PILOT_INVITE_ONLY === 'true') {
+        const location = new URL(window.location.href);
+        if (location.searchParams.get('pilotSetup') === '1') {
+          pilotPasswordSetup.current = true;
+          location.searchParams.delete('pilotSetup');
+          window.history.replaceState({}, document.title, location.pathname + location.search + location.hash);
+        }
+        if (pilotPasswordSetup.current) {
+          api.setToken(session.access_token);
+          setIsPasswordRecovery(true);
+          setIsRestoringSession(false);
+          return;
+        }
+      }
       if (event === 'PASSWORD_RECOVERY') setIsPasswordRecovery(true);
       queueMicrotask(async () => {
         if (!active) return;
@@ -286,6 +311,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           sessionGeneration.current += 1;
           authSessionUserId.current = nextUserId;
         }
+        const generationAtRestore = sessionGeneration.current;
         try {
           const token = session?.access_token ?? null;
           api.setToken(token);
@@ -296,7 +322,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setUser((currentUser) => ({ ...EMPTY_USER, role: currentUser.role }));
             return;
           }
-          const generationAtRestore = sessionGeneration.current;
           const restoredUser = await api.getCurrentUser();
           if (!active || generationAtRestore !== sessionGeneration.current ||
             authSessionUserId.current !== session.user.id) return;
@@ -304,9 +329,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setRole(restoredUser.role);
           localStorage.setItem('sa_ai_role', restoredUser.role);
           setIsAuthenticated(true);
-          setIsPasswordRecovery(false);
         } catch {
-          if (!active) return;
+          if (!active || generationAtRestore !== sessionGeneration.current) return;
           api.setToken(null);
           api.clearUserData();
           authSessionUserId.current = null;

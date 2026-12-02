@@ -5,6 +5,27 @@ from ai_service.app.config import Settings
 from ai_service.app.errors import ServiceUnavailableError
 
 
+def response_data(response):
+    try:
+        return response.data
+    except AttributeError as error:
+        raise ServiceUnavailableError("Supabase returned an invalid data response.") from error
+
+
+def response_rows(response):
+    data = response_data(response)
+    if not isinstance(data, list):
+        raise ServiceUnavailableError("Supabase returned an invalid record list.")
+    return data
+
+
+def optional_row(response):
+    data = None if response is None else response_data(response)
+    if data is not None and not isinstance(data, dict):
+        raise ServiceUnavailableError("Supabase returned an invalid single-record response.")
+    return data
+
+
 def create_user_supabase_client(settings: Settings, access_token: str) -> Client:
     if not settings.supabase_is_configured:
         raise ServiceUnavailableError("AI service Supabase access is not configured.")

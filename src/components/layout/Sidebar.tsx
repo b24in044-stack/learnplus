@@ -24,8 +24,7 @@ export type NavTab =
   | 'tutor'
   | 'materials'
   | 'assessments'
-  | 'assignment-agent'
-  | 'learning-agent'
+  | 'assignment-generation'
   | 'analytics'
   | 'learning-path'
   | 'planner'
@@ -62,11 +61,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'analytics' as NavTab, label: 'Reports', icon: BarChart3 },
     { id: 'tutor' as NavTab, label: 'AI Tutor', icon: Bot },
     { id: 'courses' as NavTab, label: 'My Courses', icon: BookOpen },
-    { id: 'learning-path' as NavTab, label: 'Learning Path', icon: GitFork },
     { id: 'planner' as NavTab, label: 'Study Planner', icon: CalendarDays },
     { id: 'attendance' as NavTab, label: 'Attendance', icon: CalendarDays },
     { id: 'projects' as NavTab, label: 'Projects & Research', icon: GitFork },
     { id: 'lab' as NavTab, label: 'Coding Lab', icon: Code2 },
+    { id: 'assignment-generation' as NavTab, label: 'Assignment Generation Agent', icon: CheckSquare },
+    { id: 'learning-path' as NavTab, label: 'Learning Agent', icon: GitFork },
   ];
   const facultyItems = [
     { id: 'instructor' as NavTab, label: 'Overview', icon: LayoutDashboard },
@@ -109,48 +109,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {items.map(({ id, label, icon: Icon }) => {
           const active = currentTab === id;
           return (
+            <React.Fragment key={id}>
+            {id === 'assignment-generation' && !isCollapsed && (
+              <p className="mt-3 px-3 text-[10px] font-semibold tracking-wide text-slate-500">AI AGENT NETWORK</p>
+            )}
             <button
               type="button"
-              key={id}
               onClick={() => onSelectTab(id)}
               className={`sidebar-link ${active ? 'is-active' : ''}`}
               title={isCollapsed ? label : undefined}
-              aria-label={isCollapsed ? label : undefined}
               aria-current={active ? 'page' : undefined}
             >
               <Icon size={16} aria-hidden="true" />
               {!isCollapsed && <span>{label}</span>}
             </button>
+            </React.Fragment>
           );
         })}
-        {role === 'student' && (
-          <>
-            {!isCollapsed && (
-              <p className="px-3 pt-4 pb-1 text-[10px] font-bold tracking-[0.12em] text-[#94A3B8]">
-                AI AGENT NETWORK
-              </p>
-            )}
-            {[
-              { id: 'assignment-agent' as NavTab, label: 'Assignment Generation Agent', icon: Sparkles },
-              { id: 'learning-agent' as NavTab, label: 'Learning Agent', icon: BarChart3 },
-            ].map(({ id, label, icon: Icon }) => {
-              const active = currentTab === id;
-              return (
-                <button
-                  type="button"
-                  key={id}
-                  onClick={() => onSelectTab(id)}
-                  className={`sidebar-link ${active ? 'is-active' : ''}`}
-                  title={isCollapsed ? label : undefined}
-                  aria-current={active ? 'page' : undefined}
-                >
-                  <Icon size={16} aria-hidden="true" />
-                  {!isCollapsed && <span>{label}</span>}
-                </button>
-              );
-            })}
-          </>
-        )}
         <button
           type="button"
           onClick={onOpenNotifications}
