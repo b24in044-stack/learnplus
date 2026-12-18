@@ -415,7 +415,7 @@ export class ApiClient {
     const startTime = performance.now();
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 2000);
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
 
       const res = await fetch(`${this.baseUrl}/health`, {
         method: 'GET',
@@ -502,7 +502,7 @@ export class ApiClient {
     const usesExtendedTimeout = endpoint === '/me'
       || /^\/admin\/institutions\/[^/]+\/pilot$/.test(endpoint);
     const timeoutMs = endpoint.startsWith('/agents/official-exams/') ? 125_000
-      : usesExtendedTimeout ? 20_000 : 6000;
+      : usesExtendedTimeout ? 60_000 : 45_000;
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     let res: Response;
     try {
